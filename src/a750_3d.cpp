@@ -697,7 +697,7 @@ bool emit_a2d_clear_color(Pm4Stream& s,
                           const ColorAttachmentTarget& rt,
                           bool ccu_is_dirty = true) noexcept {
     if (width == 0u || height == 0u) return true;
-    if (rt.ubwc) return false; // A2D solid fill does not program UBWC flag buffers; use 3D clear.
+    if (rt.ubwc) return false; // A2D solid fill UBWC flag clear needs HW validation; use proven 3D clear.
     const uint32_t cpp = std::max(1u, gmem::pixel_format_cpp(rt.format));
     if (rt.gpu_va == 0u || (rt.gpu_va & 63u) != 0u ||
         rt.pitch_bytes < width * cpp || (rt.pitch_bytes & 63u) != 0u) {
@@ -1792,6 +1792,9 @@ bool A750GraphicsEncoder::emit_begin_render_pass_sysmem(Pm4Stream& s,
     constexpr uint32_t kSysmemGrasBinCntl = kSysmemRbCntl | (1u << 27u);
     if (!s.emit_reg(regs::kRbCntl, kSysmemRbCntl)) return false;
     if (!s.emit_reg(regs::kGrasScBinCntl, kSysmemGrasBinCntl)) return false;
+    if (!s.emit_reg(regs::kGrasLrzCntl, 0u)) return false;
+    if (!s.emit_reg(regs::kGrasLrzCntl2, 0u)) return false;
+    if (!s.emit_reg(regs::kRbLrzCntl, 0u)) return false;
 
     uint32_t active_rt_end = 0u;
     for (uint32_t i = 0; i < gmem::kMaxColorAttachments; ++i) {
@@ -1967,11 +1970,64 @@ bool A750GraphicsEncoder::emit_end_render_pass_sysmem(Pm4Stream& s,
 
 bool A750GraphicsEncoder::emit_flush_cb_end(Pm4Stream& s) noexcept {
     if (!s.emit_event_write7(A7xxEvent::CacheClean)) return false;
-    if (!s.emit_wait_for_idle()) return false;
     if (!s.emit_event_write7(A7xxEvent::CacheInvalidate7)) return false;
     if (!s.emit_wait_mem_writes()) return false;
     if (!s.emit_wait_for_idle()) return false;
     return true;
+}
+
+LrzBufferLayout compute_lrz_layout(uint32_t width,
+                                   uint32_t height,
+                                   uint8_t samples) noexcept {
+    LrzBufferLayout out{};
+    if (width == 0u || height == 0u) return out;
+    const uint32_t block_w = (samples >= 4u) ? 4u : 8u;
+    const uint32_t block_h = (samples >= 2u) ? 4u : 8u;
+    const uint32_t raw_bw = (width + block_w - 1u) / block_w;
+    const uint32_t raw_bh = (height + block_h - 1u) / block_h;
+    auto align_up_u32 = [](uint32_t v, uint32_t a) noexcept -> uint32_t {
+        return (v + (a - 1u)) & ~(a - 1u);
+    };
+    const uint32_t bw = align_up_u32(std::max(1u, raw_bw), 32u);
+    const uint32_t bh = align_up_u32(std::max(1u, raw_bh), 8u);
+    const uint32_t pitch = align_up_u32(bw * 2u, 64u);
+    const uint64_t bytes =
+        (static_cast<uint64_t>(pitch) * static_cast<uint64_t>(bh) + 4095ull) & ~4095ull;
+    out.valid = true;
+    out.width_blocks = bw;
+    out.height_blocks = bh;
+    out.pitch_bytes = pitch;
+    out.buffer_bytes = std::max<uint64_t>(4096ull, bytes);
+    out.fast_clear_bytes = 1024u;
+    return out;
+}
+
+bool A750GraphicsEncoder::emit_a2d_clear_lrz(Pm4Stream& s,
+                                             const LrzBufferDesc& lrz,
+                                             float clear_depth,
+                                             bool ccu_is_dirty) noexcept {
+    if (!lrz.enabled || lrz.buffer_gpu_va == 0ull || (lrz.buffer_gpu_va & 63ull) != 0ull ||
+        lrz.pitch_bytes < 64u || (lrz.pitch_bytes & 63u) != 0u || lrz.height_blocks == 0u) {
+        return false;
+    }
+    const float cd = std::clamp(clear_depth, 0.0f, 1.0f);
+    const uint32_t u16_val = static_cast<uint32_t>(cd * 65535.0f + 0.5f) & 0xffffu;
+    A2dSolidFillDesc fill{};
+    fill.dst_iova = lrz.buffer_gpu_va;
+    fill.pitch_bytes = lrz.pitch_bytes;
+    fill.width = lrz.pitch_bytes / 2u;
+    fill.height = lrz.height_blocks;
+    fill.format = A7xxFormat::Fmt16Uint;
+    fill.ifmt = A2dIfmt::Int16;
+    fill.ifmt_type = A2dOutputIfmtType::Uint;
+    fill.swap = ColorSwap::Wzyx;
+    fill.tile_mode = TileMode::Linear;
+    fill.ccu_is_dirty = ccu_is_dirty;
+    fill.clear_rgba[0] = u16_val;
+    fill.clear_rgba[1] = 0u;
+    fill.clear_rgba[2] = 0u;
+    fill.clear_rgba[3] = 0u;
+    return A750Context::emit_a2d_solid_fill(s, fill);
 }
 
 bool A750GraphicsEncoder::emit_begin_vsc_binning(Pm4Stream& s,
@@ -1982,8 +2038,25 @@ bool A750GraphicsEncoder::emit_begin_vsc_binning(Pm4Stream& s,
         vsc.prim_stream_iova == 0u || vsc.size_iova == 0u || vsc.num_pipes == 0u) {
         return false;
     }
-    // A750 VSC Bug Fix #1: synchronize BR/BV and disable concurrent binning before VSC pass.
-    if (!s.emit_thread_control(CpThread::Br, true, true)) return false;
+    if (pass.concurrent_binning) {
+        // A750 BV/BR concurrent binning: program shared CP_SET_PSEUDO_REG on BOTH threads first,
+        // then switch to BV thread (concurrent_bin_disable=false) for VSC binning!
+        if (!s.emit_thread_control(CpThread::Both, true, false)) return false;
+        const uint32_t pseudo_ids[5] = {8u, 9u, 10u, 11u, 12u};
+        const uint64_t pseudo_addrs[5] = {
+            vsc.draw_stream_iova,
+            vsc.size_iova,
+            vsc.prim_stream_iova,
+            vsc.unk_strm_iova,
+            vsc.unk_strm_iova,
+        };
+        const uint32_t pseudo_cnt = (vsc.unk_strm_iova != 0ull) ? 5u : 3u;
+        if (!s.emit_set_pseudo_reg(pseudo_ids, pseudo_addrs, pseudo_cnt)) return false;
+        if (!s.emit_thread_control(CpThread::Bv, false, false)) return false;
+    } else {
+        // A750 VSC sequential mode: synchronize BR/BV and disable concurrent binning before VSC pass.
+        if (!s.emit_thread_control(CpThread::Br, true, true)) return false;
+    }
     if (!s.emit_set_marker(RenderMode::RM6_BIN_VISIBILITY)) return false;
     if (!s.emit_reg(regs::kGrasScWindowScissorTl, xy_pack(0u, 0u))) return false;
     if (!s.emit_reg(regs::kGrasScWindowScissorBr, xy_pack(pass.width - 1u, pass.height - 1u))) {
@@ -2003,12 +2076,40 @@ bool A750GraphicsEncoder::emit_begin_vsc_binning(Pm4Stream& s,
     if (!s.emit_reg(regs::kPcAttrBufGmemSize, kGmemVpcAttrSize)) return false;
     if (!emit_msaa_state(s, std::max<uint8_t>(1u, pass.msaa_samples))) return false;
     if (!s.emit_reg(regs::kVfdRenderMode, 1u /* BINNING_PASS */)) return false;
+    const bool lrz_active =
+        pass.depth.active && pass.lrz.enabled && pass.lrz.buffer_gpu_va != 0ull &&
+        pass.lrz.pitch_bytes >= 64u && (pass.lrz.pitch_bytes & 63u) == 0u;
     const uint32_t bin_cntl_vsc =
         ((plan.bin_w >> 5u) & 0x3fu) | (((plan.bin_h >> 4u) & 0x7fu) << 8u) |
-        (1u << 18u) /* RENDER_MODE=BINNING_PASS */ | (1u << 21u) /* FORCE_LRZ_WRITE_DIS */;
+        (1u << 18u) /* RENDER_MODE=BINNING_PASS */ |
+        (lrz_active ? 0u : (1u << 21u) /* FORCE_LRZ_WRITE_DIS */);
     if (!s.emit_reg(regs::kRbCntl, bin_cntl_vsc)) return false;
-    if (!s.emit_reg(regs::kGrasScBinCntl, bin_cntl_vsc | (1u << 27u) /* FORCE_LRZ_DIS */)) {
+    if (!s.emit_reg(regs::kGrasScBinCntl,
+                    bin_cntl_vsc | (lrz_active ? 0u : (1u << 27u) /* FORCE_LRZ_DIS */))) {
         return false;
+    }
+    if (lrz_active) {
+        const uint32_t lrz_pitch_reg = (pass.lrz.pitch_bytes >> 5u) & 0xffu;
+        const uint32_t lrz_dir = pass.lrz.direction_greater ? 2u /* GE */ : 1u /* LE */;
+        const uint32_t lrz_cntl =
+            (1u << 0u) /* ENABLE */ |
+            (pass.lrz.enable_write_in_binning ? (1u << 1u) : 0u) /* LRZ_WRITE */ |
+            (pass.lrz.direction_greater ? (1u << 2u) : 0u) /* GREATER */ |
+            (1u << 4u) /* Z_TEST_ENABLE */ |
+            (lrz_dir << 6u) |
+            (1u << 8u) /* DIR_WRITE */ |
+            (1u << 9u) /* DISABLE_ON_WRONG_DIR */;
+        if (!s.emit_reg64(regs::kGrasLrzBufferBaseLo, pass.lrz.buffer_gpu_va)) return false;
+        if (!s.emit_reg(regs::kGrasLrzBufferPitch, lrz_pitch_reg)) return false;
+        if (!s.emit_reg64(regs::kGrasLrzFastClearBufferBaseLo, pass.lrz.fast_clear_gpu_va)) return false;
+        if (!s.emit_reg(regs::kGrasLrzDepthView, 0u)) return false;
+        if (!s.emit_reg(regs::kGrasLrzCntl, lrz_cntl)) return false;
+        if (!s.emit_reg(regs::kGrasLrzCntl2, 0u)) return false;
+        if (!s.emit_reg(regs::kRbLrzCntl, 1u /* ENABLE */)) return false;
+    } else {
+        if (!s.emit_reg(regs::kGrasLrzCntl, 0u)) return false;
+        if (!s.emit_reg(regs::kGrasLrzCntl2, 0u)) return false;
+        if (!s.emit_reg(regs::kRbLrzCntl, 0u)) return false;
     }
     // A7XX VSC binning pass runs VS-only geometry binning: disable FS/RB/Depth/Stencil stages
     // ONCE before VSC_BINNING_START so Group 1 BINNING SDS remains 100% pure VFD/VPC/SP_VS!
@@ -2082,16 +2183,19 @@ bool A750GraphicsEncoder::emit_begin_vsc_binning(Pm4Stream& s,
     // A750 VSC Bug Fix #4: program VSC stream/size bases via CP_SET_PSEUDO_REG (0x56)
     // IDs 8 (DRAW_BASE), 9 (SIZE_BASE), 10 (PRIM_BASE), plus A7XX IDs 11/12 (UNK_STRM)
     // when a mapped zero BO is provided so CP_SET_BIN_DATA5_OFFSET never sees uninitialized bases!
-    const uint32_t pseudo_ids[5] = {8u, 9u, 10u, 11u, 12u};
-    const uint64_t pseudo_addrs[5] = {
-        vsc.draw_stream_iova,
-        vsc.size_iova,
-        vsc.prim_stream_iova,
-        vsc.unk_strm_iova,
-        vsc.unk_strm_iova,
-    };
-    const uint32_t pseudo_cnt = (vsc.unk_strm_iova != 0ull) ? 5u : 3u;
-    if (!s.emit_set_pseudo_reg(pseudo_ids, pseudo_addrs, pseudo_cnt)) return false;
+    // (When concurrent_binning is active, this was already emitted under CpThread::Both above.)
+    if (!pass.concurrent_binning) {
+        const uint32_t pseudo_ids[5] = {8u, 9u, 10u, 11u, 12u};
+        const uint64_t pseudo_addrs[5] = {
+            vsc.draw_stream_iova,
+            vsc.size_iova,
+            vsc.prim_stream_iova,
+            vsc.unk_strm_iova,
+            vsc.unk_strm_iova,
+        };
+        const uint32_t pseudo_cnt = (vsc.unk_strm_iova != 0ull) ? 5u : 3u;
+        if (!s.emit_set_pseudo_reg(pseudo_ids, pseudo_addrs, pseudo_cnt)) return false;
+    }
 
     // A750 VSC Bug Fix #5: VSC_PIPE_DATA_*_LENGTH = stride - 0x40 (64B overflow safety margin).
     const uint32_t prim_limit =
@@ -2114,7 +2218,9 @@ bool A750GraphicsEncoder::emit_begin_vsc_binning(Pm4Stream& s,
     return true;
 }
 
-bool A750GraphicsEncoder::emit_end_vsc_binning(Pm4Stream& s, uint64_t vis_scratch_iova) noexcept {
+bool A750GraphicsEncoder::emit_end_vsc_binning(Pm4Stream& s,
+                                               uint64_t vis_scratch_iova,
+                                               bool concurrent_binning) noexcept {
     // Disarm SDS draw-state groups from binning pass before ending visibility capture.
     if (!s.emit_set_draw_state(0u, 0u, 0ull, 0u)) return false;
     // A750 VSC Bug Fix #7: VSC_BINNING_END (0x2d) + CacheClean (0x31) + WFI + WAIT_MEM_WRITES
@@ -2126,6 +2232,10 @@ bool A750GraphicsEncoder::emit_end_vsc_binning(Pm4Stream& s, uint64_t vis_scratc
     if (!s.emit_wait_mem_writes()) return false;
     if (!s.emit_event_write7(A7xxEvent::CacheInvalidate7)) return false;
     if (!s.emit_wait_for_me()) return false;
+    if (concurrent_binning) {
+        // Synchronize BV -> BR cleanly before BR reads VSC_CHANNEL_VISIBILITY or starts tile render.
+        if (!s.emit_thread_control(CpThread::Br, true, false)) return false;
+    }
     if (vis_scratch_iova != 0ull) {
         if (!s.emit_reg_to_mem(regs::kVscChannelVisibilityBase, vis_scratch_iova, 32u)) {
             return false;
@@ -2212,12 +2322,38 @@ bool A750GraphicsEncoder::emit_begin_render_pass_gmem(Pm4Stream& s,
     }
     if (!emit_msaa_state(s, std::max<uint8_t>(1u, pass.msaa_samples))) return false;
 
+    const bool lrz_active =
+        pass.depth.active && pass.lrz.enabled && pass.lrz.buffer_gpu_va != 0ull &&
+        pass.lrz.pitch_bytes >= 64u && (pass.lrz.pitch_bytes & 63u) == 0u;
     const uint32_t bin_cntl =
         ((plan.bin_w >> 5u) & 0x3fu) | (((plan.bin_h >> 4u) & 0x7fu) << 8u) |
-        (1u << 21u) /* FORCE_LRZ_WRITE_DIS */;
+        ((lrz_active && !use_vsc_visibility) ? 0u : (1u << 21u) /* FORCE_LRZ_WRITE_DIS */);
     if (!s.emit_reg(regs::kRbCntl, bin_cntl)) return false;
-    if (!s.emit_reg(regs::kGrasScBinCntl, bin_cntl | (1u << 27u) /* FORCE_LRZ_DIS */)) {
+    if (!s.emit_reg(regs::kGrasScBinCntl,
+                    bin_cntl | (lrz_active ? 0u : (1u << 27u) /* FORCE_LRZ_DIS */))) {
         return false;
+    }
+    if (lrz_active) {
+        const uint32_t lrz_pitch_reg = (pass.lrz.pitch_bytes >> 5u) & 0xffu;
+        const uint32_t lrz_dir = pass.lrz.direction_greater ? 2u /* GE */ : 1u /* LE */;
+        const uint32_t lrz_cntl =
+            (1u << 0u) /* ENABLE */ |
+            (!use_vsc_visibility ? (1u << 1u) : 0u) /* LRZ_WRITE when not populated in VSC */ |
+            (pass.lrz.direction_greater ? (1u << 2u) : 0u) /* GREATER */ |
+            (1u << 4u) /* Z_TEST_ENABLE */ |
+            (lrz_dir << 6u) |
+            (1u << 9u) /* DISABLE_ON_WRONG_DIR */;
+        if (!s.emit_reg64(regs::kGrasLrzBufferBaseLo, pass.lrz.buffer_gpu_va)) return false;
+        if (!s.emit_reg(regs::kGrasLrzBufferPitch, lrz_pitch_reg)) return false;
+        if (!s.emit_reg64(regs::kGrasLrzFastClearBufferBaseLo, pass.lrz.fast_clear_gpu_va)) return false;
+        if (!s.emit_reg(regs::kGrasLrzDepthView, 0u)) return false;
+        if (!s.emit_reg(regs::kGrasLrzCntl, lrz_cntl)) return false;
+        if (!s.emit_reg(regs::kGrasLrzCntl2, 0u)) return false;
+        if (!s.emit_reg(regs::kRbLrzCntl, 1u /* ENABLE */)) return false;
+    } else {
+        if (!s.emit_reg(regs::kGrasLrzCntl, 0u)) return false;
+        if (!s.emit_reg(regs::kGrasLrzCntl2, 0u)) return false;
+        if (!s.emit_reg(regs::kRbLrzCntl, 0u)) return false;
     }
     if (!s.emit_reg(regs::kRbBufferCntl, 0u /* All attachments reside in on-chip GMEM */)) {
         return false;
@@ -2231,12 +2367,13 @@ bool A750GraphicsEncoder::emit_begin_render_pass_gmem(Pm4Stream& s,
     if (!s.emit_reg(regs::kRbRenderCntl, 0u)) return false;
     if (!s.emit_reg(regs::kGrasSuRenderCntl, 0u)) return false;
     if (!s.emit_reg(regs::kSpRenderCntl, 0u)) return false;
-    // Program non-context PC_DRAWCALL_CNTL_OVERRIDE (0x9e1c) ONCE for the entire GMEM render pass
-    // after GPU is idle (NEVER toggle CP_SET_VISIBILITY_OVERRIDE mid-pass while PC draws are in
-    // flight!). Unresolve/Clear/Resolve draws use VIS_CULL=0 (IGNORE_VISIBILITY) with SKIP_IB2=0,
-    // so they are never culled even when VIS_OVERRIDE=0 throughout the VSC pass.
+    // Program non-context PC_DRAWCALL_CNTL_OVERRIDE (0x9e1c) and RB_CCU_CNTL (0x8e07) ONCE for
+    // the entire GMEM render pass after GPU is idle (NEVER toggle mid-pass while draws are in flight!).
     if (skip_entry_ccu_drain) {
         if (!s.emit_wait_for_idle()) return false;
+    }
+    if (pass.concurrent_resolve) {
+        if (!s.emit_reg(regs::kRbCcuCntl, 1u /* CONCURRENT_RESOLVE */)) return false;
     }
     if (!s.emit_set_visibility_override(use_vsc_visibility ? 0u : 1u)) return false;
     if (!s.emit_skip_ib2_enable_global(0u)) return false;
@@ -2268,11 +2405,10 @@ bool A750GraphicsEncoder::emit_gmem_tile_bind_vsc(Pm4Stream& s,
     const uint32_t slot = local_by * actual_pw + local_bx;
     const uint32_t vsc_size = actual_pw * actual_ph;
     if (pipe_idx >= vsc.num_pipes) return true;
-    // CP_SET_BIN_DATA5_OFFSET writes non-context PC_VIS_STREAM_CNTL (0x9e11) and
-    // PC_{P,D}VIS_STREAM_BIN_BASE (0x9e12..0x9e15): drain PC via WFI + WFM first unless
-    // the caller already drained PC with WFI + WFM immediately prior (e.g. post-unresolve)!
+    // CP_SET_BIN_DATA5_OFFSET updates PC_VIS_STREAM_CNTL / PC_{P,D}VIS_STREAM_BIN_BASE via CP ME.
+    // On A750 (matching Mesa Turnip tu6_emit_tile_select), a lightweight CP_WAIT_FOR_ME is
+    // sufficient without a full-pipeline CP_WAIT_FOR_IDLE stall on every bin!
     if (!skip_leading_wfi) {
-        if (!s.emit_wait_for_idle()) return false;
         if (!s.emit_wait_for_me()) return false;
     }
     if (!s.emit_set_mode(0u)) return false;
@@ -2523,7 +2659,11 @@ bool A750GraphicsEncoder::emit_gmem_tile_pass_begin(Pm4Stream& s,
             }
             if (!s.emit_event_write7(A7xxEvent::CcuResolve)) return false;
         }
-        if (!s.emit_event_write7(A7xxEvent::CcuResolveClean)) return false;
+        if (pass.concurrent_resolve) {
+            if (!s.emit_event_write7(A7xxEvent::CcuEndResolveGroup)) return false;
+        } else {
+            if (!s.emit_event_write7(A7xxEvent::CcuResolveClean)) return false;
+        }
     }
 
     // Reset pending CP_LOAD_STATE6 loads once at bin start (BEFORE optional 3D unresolve draws
@@ -2630,8 +2770,15 @@ bool A750GraphicsEncoder::emit_gmem_tile_pass_resolve(Pm4Stream& s,
         const auto& rt = pass.colors[i];
         const auto& pa = plan.colors[i];
         if (!rt.active || !pa.active || !pa.needs_gmem_store) continue;
-        if (color_wants_store_msaa(rt)) ++total_store_ops;
-        if (color_wants_resolve(rt)) ++total_store_ops;
+        // A store clipped at resolve_x_limit <= bin x0 is skipped (nothing left of the clip).
+        const bool clip_skips = rt.resolve_x_limit != 0u && rt.resolve_x_limit <= x0;
+        if (color_wants_store_msaa(rt) && !(clip_skips && !rt.edge_on_resolve)) ++total_store_ops;
+        if (color_wants_resolve(rt) && !(clip_skips && rt.edge_on_resolve)) ++total_store_ops;
+        // Right-edge shadow store (see ColorAttachmentTarget::edge_shadow_va) is one extra op.
+        if (rt.edge_shadow_va != 0u &&
+            (rt.edge_on_resolve ? color_wants_resolve(rt) : color_wants_store_msaa(rt))) {
+            ++total_store_ops;
+        }
     }
     if (depth_wants_store_msaa()) ++total_store_ops;
     if (depth_wants_resolve()) ++total_store_ops;
@@ -2659,11 +2806,15 @@ bool A750GraphicsEncoder::emit_gmem_tile_pass_resolve(Pm4Stream& s,
             break;
         }
     }
-    auto emit_resolve_window = [&](uint32_t y_shift) noexcept -> bool {
+    uint32_t cur_x_limit = 0u;
+    auto emit_resolve_window = [&](uint32_t y_shift, uint32_t x_limit) noexcept -> bool {
         const uint32_t sy0 = y0 - y_shift;
         const uint32_t sy1 = y1 - y_shift;
+        // Optional right-edge clip: x_limit is a multiple of 16 px (and 64 B), so the aligned block
+        // store below ends exactly at x_limit - 1 and never touches the unpadded right edge.
+        const uint32_t cx1 = (x_limit != 0u && x_limit > x0 && x_limit - 1u < x1) ? (x_limit - 1u) : x1;
         // Adreno A750 GMEM BLIT_EVENT_STORE requires RB_RESOLVE_CNTL_2 aligned up to 16x4!
-        const uint32_t x1_aligned = align_up_u32(x1 + 1u, 16u) - 1u;
+        const uint32_t x1_aligned = align_up_u32(cx1 + 1u, 16u) - 1u;
         const uint32_t sy1_aligned = align_up_u32(sy1 + 1u, 4u) - 1u;
         return s.emit_reg(regs::kRbResolveCntl1, xy_pack(x0, sy0)) &&
                s.emit_reg(regs::kRbResolveCntl2, xy_pack(x1_aligned, sy1_aligned)) &&
@@ -2673,25 +2824,35 @@ bool A750GraphicsEncoder::emit_gmem_tile_pass_resolve(Pm4Stream& s,
                     ((plan.bin_w >> 5u) & 0x3fu) | (((plan.bin_h >> 4u) & 0x7fu) << 8u))) {
         return false;
     }
-    if (!emit_resolve_window(cur_y_shift)) return false;
+    if (!emit_resolve_window(cur_y_shift, 0u)) return false;
 
     uint32_t op_idx = 0u;
+    // `to_edge_shadow`: unclipped store of this bin into rt.edge_shadow_va (linear, padded pitch).
     auto emit_one_color_store = [&](uint32_t i, const ColorAttachmentTarget& rt,
                                     const gmem::PlannedAttachment& pa, bool msaa_resolve,
-                                    uint32_t want_y_shift) noexcept -> bool {
-        const uint64_t dst_va = msaa_resolve ? rt.resolve_gpu_va : rt.gpu_va;
+                                    uint32_t want_y_shift, uint32_t want_x_limit,
+                                    bool to_edge_shadow) noexcept -> bool {
+        const uint64_t dst_va = to_edge_shadow ? rt.edge_shadow_va
+                                               : (msaa_resolve ? rt.resolve_gpu_va : rt.gpu_va);
         if (dst_va == 0u) return true;
-        if (want_y_shift != cur_y_shift) {
-            if (!emit_resolve_window(want_y_shift)) return false;
+        if (want_y_shift != cur_y_shift || want_x_limit != cur_x_limit) {
+            if (!emit_resolve_window(want_y_shift, want_x_limit)) return false;
             cur_y_shift = want_y_shift;
+            cur_x_limit = want_x_limit;
         }
         const uint32_t last_bit = (op_idx + 1u == total_store_ops) ? (1u << 8u) : 0u;
-        const uint32_t dst_pitch = msaa_resolve ? rt.resolve_pitch_bytes : rt.pitch_bytes;
+        const uint32_t dst_pitch =
+            to_edge_shadow ? rt.edge_shadow_pitch_bytes
+                           : (msaa_resolve ? rt.resolve_pitch_bytes : rt.pitch_bytes);
         const uint32_t dst_apitch =
-            msaa_resolve
+            to_edge_shadow
+                ? (rt.edge_shadow_array_pitch_bytes != 0 ? rt.edge_shadow_array_pitch_bytes
+                                                         : (dst_pitch * pass.height))
+            : msaa_resolve
                 ? (rt.resolve_array_pitch_bytes != 0 ? rt.resolve_array_pitch_bytes : (dst_pitch * pass.height))
                 : (rt.array_pitch_bytes != 0 ? rt.array_pitch_bytes : (dst_pitch * pass.height));
-        const TileMode dst_tile = msaa_resolve ? rt.resolve_tile_mode : rt.tile_mode;
+        const TileMode dst_tile =
+            to_edge_shadow ? TileMode::Linear : (msaa_resolve ? rt.resolve_tile_mode : rt.tile_mode);
         const uint32_t gmem_msaa = encode_msaa_samples(rt.samples);
         const uint32_t sys_msaa = msaa_resolve ? 0u /* 1x resolved output */ : gmem_msaa;
         const uint64_t dst_flag_va = msaa_resolve ? rt.resolve_flag_gpu_va : rt.flag_gpu_va;
@@ -2699,7 +2860,7 @@ bool A750GraphicsEncoder::emit_gmem_tile_pass_resolve(Pm4Stream& s,
             msaa_resolve ? rt.resolve_flag_pitch_bytes : rt.flag_pitch_bytes;
         const uint32_t dst_flag_apitch =
             msaa_resolve ? rt.resolve_flag_array_pitch_bytes : rt.flag_array_pitch_bytes;
-        const bool use_ubwc = ((msaa_resolve ? rt.resolve_ubwc : rt.ubwc) &&
+        const bool use_ubwc = !to_edge_shadow && ((msaa_resolve ? rt.resolve_ubwc : rt.ubwc) &&
                                dst_tile == TileMode::Tile3 && dst_flag_va != 0u);
 
         A7xxFormat hw_fmt = A7xxFormat::Fmt8888Unorm;
@@ -2755,11 +2916,28 @@ bool A750GraphicsEncoder::emit_gmem_tile_pass_resolve(Pm4Stream& s,
         const bool do_resolve = color_wants_resolve(rt);
         if (do_store) {
             const uint32_t y_sh = (!do_resolve && rt.resolve_y_offset <= y0) ? rt.resolve_y_offset : 0u;
-            if (!emit_one_color_store(i, rt, pa, false, y_sh)) return false;
+            const bool edged = !rt.edge_on_resolve;
+            const uint32_t xl = edged ? rt.resolve_x_limit : 0u;
+            // A bin lying entirely right of the clip has nothing to store directly.
+            if (xl == 0u || xl > x0) {
+                if (!emit_one_color_store(i, rt, pa, false, y_sh, xl, false)) return false;
+            }
+            if (edged && rt.edge_shadow_va != 0u &&
+                !emit_one_color_store(i, rt, pa, false, 0u, 0u, true)) {
+                return false;
+            }
         }
         if (do_resolve) {
             const uint32_t y_sh = (rt.resolve_y_offset <= y0) ? rt.resolve_y_offset : 0u;
-            if (!emit_one_color_store(i, rt, pa, true, y_sh)) return false;
+            const bool edged = rt.edge_on_resolve;
+            const uint32_t xl = edged ? rt.resolve_x_limit : 0u;
+            if (xl == 0u || xl > x0) {
+                if (!emit_one_color_store(i, rt, pa, true, y_sh, xl, false)) return false;
+            }
+            if (edged && rt.edge_shadow_va != 0u &&
+                !emit_one_color_store(i, rt, pa, true, 0u, 0u, true)) {
+                return false;
+            }
         }
     }
 
@@ -2768,9 +2946,10 @@ bool A750GraphicsEncoder::emit_gmem_tile_pass_resolve(Pm4Stream& s,
     const bool do_stencil_store = stencil_wants_store_msaa();
     const bool do_stencil_resolve = stencil_wants_resolve();
     if (do_depth_store || do_depth_resolve || do_stencil_store || do_stencil_resolve) {
-        if (cur_y_shift != 0u) {
-            if (!emit_resolve_window(0u)) return false;
+        if (cur_y_shift != 0u || cur_x_limit != 0u) {
+            if (!emit_resolve_window(0u, 0u)) return false;
             cur_y_shift = 0u;
+            cur_x_limit = 0u;
         }
     }
 
@@ -2867,8 +3046,12 @@ bool A750GraphicsEncoder::emit_gmem_tile_pass_resolve(Pm4Stream& s,
     if (do_stencil_store && !emit_one_stencil_store(false)) return false;
     if (do_stencil_resolve && !emit_one_stencil_store(true)) return false;
 
-    // Clean BR-only sequential resolve cache for this bin (NEVER CcuEndResolveGroup while RB_CCU_CNTL==0).
-    if (!s.emit_event_write7(A7xxEvent::CcuResolveClean)) return false;
+    if (pass.concurrent_resolve) {
+        if (!s.emit_event_write7(A7xxEvent::CcuEndResolveGroup)) return false;
+    } else {
+        // Clean BR-only sequential resolve cache for this bin (NEVER CcuEndResolveGroup while RB_CCU_CNTL==0).
+        if (!s.emit_event_write7(A7xxEvent::CcuResolveClean)) return false;
+    }
     (void)op_idx;
     return true;
 }
@@ -2891,17 +3074,29 @@ bool A750GraphicsEncoder::emit_gmem_tile_to_gfx_barrier(Pm4Stream& s) noexcept {
            s.emit_reg(regs::kSpUpdateCntl, 0x01fffeffu);
 }
 
-bool A750GraphicsEncoder::emit_end_render_pass_gmem(Pm4Stream& s, bool has_depth_stencil) noexcept {
+bool A750GraphicsEncoder::emit_end_render_pass_gmem(Pm4Stream& s,
+                                                    bool has_depth_stencil,
+                                                    bool concurrent_resolve,
+                                                    bool concurrent_binning) noexcept {
     if (!s.emit_set_marker(RenderMode::RM6_BIN_RENDER_END)) return false;
     if (!s.emit_skip_ib2_enable_local(0u)) return false;
     if (!s.emit_skip_ib2_enable_global(0u)) return false;
     if (!emit_msaa_state(s, 1u)) return false;
     if (!s.emit_reg(regs::kGrasScCntl, 2u /* CCUSINGLECACHELINESIZE=2 */)) return false;
+    if (!s.emit_reg(regs::kGrasLrzCntl, 0u)) return false;
+    if (!s.emit_reg(regs::kGrasLrzCntl2, 0u)) return false;
+    if (!s.emit_reg(regs::kRbLrzCntl, 0u)) return false;
     if (!s.emit_event_write7(A7xxEvent::CcuResolveClean)) return false;
     if (!s.emit_event_write7(A7xxEvent::CcuFlushColor)) return false;
     if (has_depth_stencil && !s.emit_event_write7(A7xxEvent::CcuFlushDepth)) return false;
     if (!s.emit_event_write7(A7xxEvent::CacheClean)) return false;
     if (!s.emit_wait_for_idle()) return false;
+    if (concurrent_resolve) {
+        if (!s.emit_reg(regs::kRbCcuCntl, 0u)) return false;
+    }
+    if (concurrent_binning) {
+        if (!s.emit_thread_control(CpThread::Br, true, true)) return false;
+    }
     // Restore non-context PC_DRAWCALL_CNTL_OVERRIDE (0x9e1c) strictly AFTER WFI so final bin
     // draws are 100% drained before disabling VSC culling.
     if (!s.emit_set_visibility_override(1u)) return false;
@@ -3405,7 +3600,8 @@ bool A750GraphicsEncoder::emit_bind_pipeline_core(Pm4Stream& s,
     // RB-blended draws & unresolve blits stay at SINGLE_PRIM_MODE=0 (full RB pipelining), and
     // VSC culling / CP_SKIP_IB2 never lose GRAS_SC_CNTL state!
     const uint32_t single_prim =
-        (fs.uses_rog_attachment || fs.uses_rog_buffer)
+        (fs.uses_rog_attachment || fs.uses_rog_buffer ||
+         (pipe.sysmem_pass && fs.fb_fetch_mask != 0u))
             ? (1u << 3u) /* FLUSH_PER_OVERLAP_AND_OVERWRITE */
             : ((fs.fb_fetch_mask != 0u) ? (3u << 3u) /* FLUSH_PER_OVERLAP */ : 0u);
     if (!s.emit_reg(regs::kGrasScCntl, 2u /* CCUSINGLECACHELINESIZE=2 */ | single_prim)) {

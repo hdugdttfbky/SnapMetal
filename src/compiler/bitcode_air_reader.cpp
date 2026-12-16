@@ -2594,9 +2594,13 @@ std::shared_ptr<const ParsedAirModule> get_or_parse_air_module(const uint8_t* da
                 while (idx < all_entries.size()) {
                     const auto& ve = all_entries[idx++];
                     if (ve.kind == BitstreamParser::EntryKind::EndBlock) break;
-                    if (ve.kind == BitstreamParser::EntryKind::Record && ve.id == 1u && ve.ops.size() >= 2) {
+                    if (ve.kind == BitstreamParser::EntryKind::Record &&
+                        ((ve.id == 1u && ve.ops.size() >= 2u) ||
+                         ((ve.id == 3u || ve.id == 4u) && ve.ops.size() >= 3u))) {
+                        // VST_CODE_ENTRY (1): [valueid, chars...]
+                        // VST_CODE_FNENTRY (3): [valueid, bitcode_word_offset, chars...] (used by VERSION=1 AIR/Unity MTLB!)
                         const uint32_t vid = static_cast<uint32_t>(ve.ops[0]);
-                        const std::string name = ops_to_string(ve.ops, 1u);
+                        const std::string name = ops_to_string(ve.ops, (ve.id == 1u) ? 1u : 2u);
                         if (vid < mod.module_values.size()) {
                             const auto& slot = mod.module_values[vid];
                             if (slot.kind == BcModule::ValKind::Function && mod.functions[slot.index].name.empty()) {
@@ -3055,9 +3059,22 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                                 } else {
                                     fn_has_implicit_imageblock_arg = true;
                                 }
-                            } else if (tok == "air.sample" || tok == "air.sample_perspective" ||
+                            } else if (tok == "air.sample_perspective" ||
                                        tok == "air.sample_no_perspective") {
                                 out_fn->uses_sample_freq = true;
+                            } else if (tok == "air.sample") {
+                                // Only set per-sample shading for fragment inputs, NEVER for
+                                // `texture2d<T, access::sample>` args (which emit !"air.texture" + !"air.sample").
+                                bool is_tex_arg = false;
+                                for (size_t tk = 0u; tk < sub.size(); ++tk) {
+                                    if (sub[tk] < local_mod.md_items.size() &&
+                                        local_mod.md_items[sub[tk]].kind == MdItem::Kind::String &&
+                                        local_mod.md_items[sub[tk]].str == "air.texture") {
+                                        is_tex_arg = true;
+                                        break;
+                                    }
+                                }
+                                if (!is_tex_arg) out_fn->uses_sample_freq = true;
                             } else if (tok == "air.write" || tok == "air.read_write") {
                                 arg_is_rw_tex[arg_no.val] = true;
                             }
@@ -3494,8 +3511,8 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
 
         std::string generated_name;
         for (const std::string& t : tags) {
-            if (t.rfind("generated(", 0) == 0 || t.find("air.fragment_input") != std::string::npos) {
-                if (t.rfind("generated(", 0) == 0) generated_name = t;
+            if (t.rfind("generated(", 0) == 0 || t.rfind("user(", 0) == 0) {
+                generated_name = t;
             }
         }
 
@@ -15698,10 +15715,20 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         if (rt && rt->kind == TypeDesc::Kind::Struct) {
                             uint32_t flat_pos = 0u;
                             uint32_t var_slot = 0u;
+                            bool has_explicit_pos = false;
+                            for (size_t pm = 0; pm < rt->members.size() && pm < output_tags.size(); ++pm) {
+                                for (const auto& t : output_tags[pm]) {
+                                    if (t == "air.position") {
+                                        has_explicit_pos = true;
+                                        break;
+                                    }
+                                }
+                                if (has_explicit_pos) break;
+                            }
                             for (size_t m = 0; m < rt->members.size(); ++m) {
                                 const uint32_t ml = local_mod.flat_lanes(rt->members[m]);
                                 const ValueType mst = local_mod.scalar_snap_type(rt->members[m]);
-                                bool is_pos = (m == 0);
+                                bool is_pos = (!has_explicit_pos && m == 0);
                                 bool is_psize = false;
                                 bool is_layer = false;
                                 bool is_viewport = false;
@@ -15714,7 +15741,7 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                                         if (t == "air.render_target_array_index") is_layer = true;
                                         if (t == "air.viewport_array_index") is_viewport = true;
                                         if (t == "air.clip_distance") is_clip_dist = true;
-                                        if (t.rfind("generated(", 0) == 0) vname = t;
+                                        if (t.rfind("generated(", 0) == 0 || t.rfind("user(", 0) == 0) vname = t;
                                     }
                                 }
                                 if (is_layer && !is_pos) {

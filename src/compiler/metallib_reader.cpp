@@ -360,7 +360,8 @@ bool parse_impl(const uint8_t* data,
                 size_t size,
                 bool zero_copy,
                 MetallibArchive* out_archive,
-                std::string* out_error) {
+                std::string* out_error,
+                std::shared_ptr<const void> borrow_owner = nullptr) {
     if (!data || size < 4 || !out_archive) {
         if (out_error) *out_error = "null or empty shader library buffer";
         return false;
@@ -377,12 +378,14 @@ bool parse_impl(const uint8_t* data,
         return false;
     }
 
-    std::shared_ptr<std::vector<uint8_t>> backing;
     if (zero_copy) {
-        backing = std::make_shared<std::vector<uint8_t>>(slice_data, slice_data + slice_size);
+        std::shared_ptr<const ByteBlob> backing =
+            borrow_owner ? std::make_shared<const ByteBlob>(slice_data, slice_size, std::move(borrow_owner))
+                         : std::make_shared<const ByteBlob>(
+                               std::vector<uint8_t>(slice_data, slice_data + slice_size));
         data = backing->data();
         size = backing->size();
-        out_archive->backing_blob = backing;
+        out_archive->backing_blob = std::move(backing);
     } else {
         data = slice_data;
         size = slice_size;
@@ -442,6 +445,15 @@ bool MetallibReader::parse_zero_copy(const uint8_t* data,
                                      MetallibArchive* out_archive,
                                      std::string* out_error) {
     return parse_impl(data, size, /*zero_copy=*/true, out_archive, out_error);
+}
+
+bool MetallibReader::parse_borrowed(const uint8_t* data,
+                                    size_t size,
+                                    std::shared_ptr<const void> owner,
+                                    MetallibArchive* out_archive,
+                                    std::string* out_error) {
+    if (!owner) return parse_impl(data, size, /*zero_copy=*/true, out_archive, out_error);
+    return parse_impl(data, size, /*zero_copy=*/true, out_archive, out_error, std::move(owner));
 }
 
 } // namespace snapmetal::compiler

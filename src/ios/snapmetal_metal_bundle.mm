@@ -806,6 +806,19 @@ bool snap_decompress_io_bytes(MTLIOCompressionMethod method,
 
 // ---- Architecture & Pipeline Reflection ----
 
+namespace {
+// Apple GPU Mach-O CPU type/subtype that Metal's newArchitectureNameString() decodes to
+// "applegpu_g14p" (subtypes 0x162 and 0x172 both map there).
+constexpr cpu_type_t kSnapArchCpuType = 0x01000013;
+constexpr cpu_subtype_t kSnapArchCpuSubtype = 0x162;
+} // namespace
+
+// Setters of Metal's private MTLTargetDeviceArchitecture (cpuType/subType are `unsigned int`).
+@protocol SnapMTLTargetDeviceArchitectureSPI <NSObject>
+- (void)setCpuType:(uint32_t)cpuType;
+- (void)setSubType:(uint32_t)subType;
+@end
+
 @interface SnapMTLArchitecture : MTLArchitecture {
 @public
     NSString* _archName;
@@ -820,6 +833,8 @@ bool snap_decompress_io_bytes(MTLIOCompressionMethod method,
 }
 - (NSString*)name { return _archName ?: @"applegpu_g14p"; }
 - (NSString*)revision { return @"0"; }
+- (cpu_type_t)cpuType { return kSnapArchCpuType; }
+- (cpu_subtype_t)cpuSubtype { return kSnapArchCpuSubtype; }
 - (NSString*)description {
     return [NSString stringWithFormat:@"<SnapMTLArchitecture: %@>", [self name]];
 }
@@ -1161,8 +1176,8 @@ NSArray<id<MTLBinding>>* build_bindings_from_compiled_shader(
 - (MTLSize)copyGranularity { return MTLSizeMake(_blockW ? _blockW : 1u, _blockH ? _blockH : 1u, 1u); }
 - (SnapMTLTextureLayoutWatermark)watermark {
     SnapMTLTextureLayoutWatermark wm{};
-    wm.words[0] = 0x534E41504D544C31ULL; // "SNAPMTL1"
-    wm.words[1] = static_cast<uint64_t>(_bpp ? _bpp : 4u);
+    wm.words[0] = 0ULL;
+    wm.words[1] = 0ULL;
     return wm;
 }
 - (void)initializeTextureMemory:(void*)textureMemory {
@@ -1694,6 +1709,10 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
     td.usage = static_cast<uint32_t>(d.usage);
     td.resource_options = static_cast<uint32_t>(d.resourceOptions);
     td.swizzle_packed = pack_mtl_swizzle(d.swizzle);
+    if ([d respondsToSelector:@selector(rotation)]) {
+        td.rotation = static_cast<uint32_t>(
+            reinterpret_cast<NSUInteger (*)(id, SEL)>(objc_msgSend)(d, @selector(rotation)));
+    }
 
     snapmetal::gmem::PixelFormat pf{};
     bool srgb = false;
@@ -2761,7 +2780,7 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
         fn->bitcode_offset = found->backing_offset;
         fn->bitcode_len = found->backing_size;
     } else {
-        fn->bitcode_ref = std::shared_ptr<const std::vector<uint8_t>>(_lib, &found->bitcode);
+        fn->bitcode_ref = snapmetal::compiler::ByteBlob::view_of(found->bitcode, _lib);
     }
     extract_fc_overrides(fn->constant_overrides);
 
@@ -6052,10 +6071,18 @@ std::shared_ptr<snapmetal::runtime::SnapTexture> snap_make_3d_plane_view(
     view->desc.depth = 1u;
     view->desc.mip_levels = 1u;
     view->desc.array_length = 1u;
-    view->ubwc = false;
-    view->bytes_per_row = tex->mip_pitch(level);
-    view->base_offset = static_cast<uint32_t>(new_base);
-    view->init_mip_layout(view->bytes_per_row);
+    if (tex->ubwc && level == 0u && z_plane == 0u && tex->ubwc_layout.valid) {
+        // Preserve UBWC 4.0 flag-buffer + macro-tile layout for compatible 2D mip-0 slice-0 views.
+        view->ubwc = true;
+        view->ubwc_layout = tex->ubwc_layout;
+        view->bytes_per_row = tex->ubwc_layout.data_pitch_bytes;
+        view->base_offset = tex->base_offset;
+    } else {
+        view->ubwc = false;
+        view->bytes_per_row = tex->mip_pitch(level);
+        view->base_offset = static_cast<uint32_t>(new_base);
+        view->init_mip_layout(view->bytes_per_row);
+    }
     return view;
 }
 
@@ -8931,7 +8958,16 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     });
     return sArch;
 }
-- (id)targetDeviceArchitecture { return [self architecture]; }
+- (id)targetDeviceArchitecture {
+    // MPSDevice::MPSDevice() sends cpuType and subType to this unconditionally. Hand out Metal's
+    // own MTLTargetDeviceArchitecture, fresh per call like AGX; version/driverVersion stay 0.
+    Class cls = objc_getClass("MTLTargetDeviceArchitecture");
+    if (!cls) return nil; // same as -[_MTLDevice targetDeviceArchitecture]
+    id<SnapMTLTargetDeviceArchitectureSPI> arch = [cls new];
+    [arch setCpuType:static_cast<uint32_t>(kSnapArchCpuType)];
+    [arch setSubType:static_cast<uint32_t>(kSnapArchCpuSubtype)];
+    return arch;
+}
 - (NSUInteger)maxBufferLength {
     return std::max<NSUInteger>(1024ULL * 1024ULL * 1024ULL, 1024ULL * 1024ULL * 1024ULL);
 }
@@ -9360,6 +9396,10 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     td.usage = static_cast<uint32_t>(d.usage);
     td.resource_options = static_cast<uint32_t>(d.resourceOptions);
     td.swizzle_packed = pack_mtl_swizzle(d.swizzle);
+    if ([d respondsToSelector:@selector(rotation)]) {
+        td.rotation = static_cast<uint32_t>(
+            reinterpret_cast<NSUInteger (*)(id, SEL)>(objc_msgSend)(d, @selector(rotation)));
+    }
     std::shared_ptr<snapmetal::runtime::SnapTexture> t;
     if ([d respondsToSelector:@selector(placementSparsePageSize)] && d.placementSparsePageSize != 0) {
         auto sp = gDevice->new_sparse_texture(td);
@@ -9417,14 +9457,21 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     td.usage = static_cast<uint32_t>(d.usage);
     td.resource_options = static_cast<uint32_t>(d.resourceOptions);
     td.swizzle_packed = pack_mtl_swizzle(d.swizzle);
+    if ([d respondsToSelector:@selector(rotation)]) {
+        td.rotation = static_cast<uint32_t>(
+            reinterpret_cast<NSUInteger (*)(id, SEL)>(objc_msgSend)(d, @selector(rotation)));
+    }
     td.is_drawable = true;
     td.is_iosurface_ref_pin = true;
 
+    const uint32_t surf_w = static_cast<uint32_t>(IOSurfaceGetWidth(surface));
+    const uint32_t surf_h = static_cast<uint32_t>(IOSurfaceGetHeight(surface));
+    const uint32_t mode_w = gScanoutModeWidth.load(std::memory_order_relaxed);
+    const uint32_t mode_h = gScanoutModeHeight.load(std::memory_order_relaxed);
     const uint32_t fourcc = static_cast<uint32_t>(IOSurfaceGetPixelFormat(surface));
     const uint32_t surf_id = static_cast<uint32_t>(IOSurfaceGetID(surface));
     if (is_backboardd_process() && planes == 0u && fourcc == 0x42475241u &&
-        IOSurfaceGetWidth(surface) == gScanoutModeWidth.load(std::memory_order_relaxed) &&
-        IOSurfaceGetHeight(surface) == gScanoutModeHeight.load(std::memory_order_relaxed)) {
+        ((surf_w == mode_w && surf_h == mode_h) || (surf_w == mode_h && surf_h == mode_w))) {
         note_recent_scanout_surface(surf_id, surface);
         td.is_display_scanout = ((td.usage & 0x4u) != 0u);
     }
@@ -9449,6 +9496,12 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
         static_cast<uint32_t>(plane), static_cast<uint32_t>(planes), fourcc, surf_id, bo_pin,
         p1_off, p1_row);
     if (!t) {
+        static std::atomic<uint32_t> sIosurfRejectLogs{0u};
+        if (sIosurfRejectLogs.fetch_add(1u, std::memory_order_relaxed) < 4u) {
+            NSLog(@"snapmetal: newTextureWithDescriptor:iosurface rejected desc=(%ux%u fmt=%u rot=%u) iosurf=(%ux%u row=%zu alloc=%zu fourcc=0x%08x)",
+                  td.width, td.height, td.pixel_format, td.rotation,
+                  surf_w, surf_h, row, alloc_sz, fourcc);
+        }
         return nil;
     }
     t->host_pin = std::move(bo_pin);
@@ -9577,7 +9630,10 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
         return nil;
     }
     std::string err;
-    auto lib = gDevice->new_library(static_cast<const uint8_t*>(bytes), sz, &err);
+    // v50: borrow the mapped bytes (the lambda's strong capture keeps `mapped` alive) instead of
+    // copying the whole metallib.
+    std::shared_ptr<const void> keep(static_cast<const void*>(bytes), [mapped](const void*) { (void)mapped; });
+    auto lib = gDevice->new_library(static_cast<const uint8_t*>(bytes), sz, &err, std::move(keep));
     if (!lib) {
         if (error) *error = make_mtl_error([NSString stringWithUTF8String:err.c_str()]);
         return nil;
@@ -9611,7 +9667,9 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
         return nil;
     }
     std::string err;
-    auto lib = gDevice->new_library(static_cast<const uint8_t*>(d.bytes), d.length, &err);
+    // v50: borrow the (mapped-if-safe) NSData instead of copying the whole file.
+    std::shared_ptr<const void> keep(d.bytes, [d](const void*) { (void)d; });
+    auto lib = gDevice->new_library(static_cast<const uint8_t*>(d.bytes), d.length, &err, std::move(keep));
     if (!lib) {
         if (gDevice) {
             const char* base = (path && path.lastPathComponent.UTF8String)
@@ -9753,6 +9811,34 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
         id<MTLLibrary> lib = [self newLibraryWithStitchedDescriptor:dCopy error:&err];
         if (handler) handler(lib, err);
     });
+}
+// The inherited _MTLDevice versions of these run Apple's MTLLibraryBuilder/MTLCompiler (backend
+// picked from targetDeviceArchitecture) and return _MTLLibrary objects whose functions SnapMetal
+// pipelines reject as foreign, so fail them up front.
+- (id<MTLLibrary>)newLibraryWithSource:(NSString*)source
+                               options:(MTLCompileOptions*)options
+                                 error:(NSError**)error {
+    (void)source;
+    (void)options;
+    if (error) *error = make_mtl_error(@"MSL source compilation is not supported by SnapMetal");
+    return nil;
+}
+- (void)newLibraryWithSource:(NSString*)source
+                     options:(MTLCompileOptions*)options
+           completionHandler:(MTLNewLibraryCompletionHandler)handler {
+    dispatch_async(snapmetal_compile_queue(), ^{
+        NSError* err = nil;
+        id<MTLLibrary> lib = [self newLibraryWithSource:source options:options error:&err];
+        if (handler) handler(lib, err);
+    });
+}
+- (id<MTLLibrary>)newLibraryWithDAG:(NSString*)dag
+                          functions:(NSArray<id<MTLFunction>>*)functions
+                              error:(NSError**)error {
+    (void)dag;
+    (void)functions;
+    if (error) *error = make_mtl_error(@"function DAG libraries are not supported by SnapMetal");
+    return nil;
 }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor*)d
                                                               error:(NSError**)error {

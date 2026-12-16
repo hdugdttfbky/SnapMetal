@@ -86,8 +86,8 @@ bool is_atomic_op(Op op) noexcept {
 bool has_multi_def_lanes(const Inst& ins) noexcept {
     if (is_tex_vec4_op(ins.op) || ins.op == Op::RayIntersect) return true;
     if (ins.vector_def4 != 0u) return true;
-    if (is_atomic_op(ins.op)) {
-        if (ins.subop == static_cast<uint8_t>(AtomicTypeMode::U64)) return true;
+    if (is_atomic_op(ins.op) || ins.op == Op::LoadGlobal) {
+        if (is_atomic_op(ins.op) && ins.subop == static_cast<uint8_t>(AtomicTypeMode::U64)) return true;
         for (uint32_t lid : ins.vector_defs) {
             if (lid != 0u) return true;
         }
@@ -836,6 +836,828 @@ uint32_t compute_max_inst_id(const SnapFunction& fn) noexcept {
     return mx;
 }
 
+/// Full unrolling of small constant-trip-count single-block loops (v50).
+///
+/// Shape accepted (exactly what the AIR reader emits for a rotated LLVM loop):
+///
+///     [preheader]  ... ; mov(aux=P_i) init_i ... ; br H
+///     label H      body (no labels / branches / phi copies)          ; cbr cond, T, F
+///     label L      [mov tmp] ; mov(aux=P_i) next_i ... ; br H         (L is one of T/F)
+///     ...                                                             (the other target = exit E)
+///
+/// The body is cloned iteration by iteration while integer ops with all-constant operands are
+/// folded; the loop is only unrolled when `cond` folds to a constant on EVERY iteration (i.e. the
+/// trip count is an exact compile-time constant), the trip count is <= kMaxTrips and the
+/// unrolled size stays <= kMaxUnrolledInsts.  Values used after the loop are renamed to the clone
+/// defined in the last iteration; phi targets used after the loop map to their value at the start
+/// of the last iteration (the exit is taken from the body, before the latch copies).
+///
+/// Effect on QuartzCore `compute_simd_blur_*` / `tile_simd_blur_*` (27 iterations): the loop
+/// counter becomes a constant per copy, so the weight load `weights[i]` becomes a static-offset
+/// load of a `constant` buffer (promoted to the UBO preamble by the existing ldc.k path, which the
+/// runtime binds with size checks), and the `simd_shuffle_and_fill_down(.., i)` delta becomes an
+/// immediate (`shfl.*.u16 #imm`, no cov.u16u32 + shfl.u32 + cov.u32u16 widening).
+void unroll_const_loops_pass(SnapFunction& fn) {
+    static const bool disabled = []() noexcept {
+        const char* v = std::getenv("SNAPMETAL_NO_UNROLL");
+        return v && v[0] == '1';
+    }();
+    if (disabled || fn.insts.empty()) return;
+    constexpr uint32_t kMaxTrips = 32u;
+    constexpr size_t kMaxUnrolledInsts = 1536u;
+    constexpr size_t kMaxBodyInsts = 192u;
+
+    auto int_width = [](ValueType t) noexcept -> uint32_t {
+        return (t == ValueType::U16 || t == ValueType::I16) ? 16u : 32u;
+    };
+    auto is_int_type = [](ValueType t) noexcept -> bool {
+        return t == ValueType::U16 || t == ValueType::I16 || t == ValueType::U32 ||
+               t == ValueType::I32;
+    };
+    auto mask_w = [](uint64_t v, uint32_t w) noexcept -> uint64_t {
+        return w >= 64u ? v : (v & ((1ull << w) - 1ull));
+    };
+    auto sext_w = [](uint64_t v, uint32_t w) noexcept -> int64_t {
+        const uint64_t m = (w >= 64u) ? ~0ull : ((1ull << w) - 1ull);
+        v &= m;
+        if (w < 64u && (v >> (w - 1u)) & 1ull) v |= ~m;
+        return static_cast<int64_t>(v);
+    };
+
+    for (int round = 0; round < 8; ++round) {
+        const size_t n = fn.insts.size();
+        auto live_next = [&](size_t i) -> size_t {
+            ++i;
+            while (i < n && fn.insts[i].dead) ++i;
+            return i;
+        };
+        auto live_prev = [&](size_t i) -> size_t { // returns n when none
+            while (i > 0u) {
+                --i;
+                if (!fn.insts[i].dead) return i;
+            }
+            return n;
+        };
+
+        // Function-wide facts.
+        std::unordered_map<uint32_t, uint32_t> lbl_refs;
+        std::unordered_map<uint32_t, uint32_t> phi_def_count; // aux target -> # of Mov(aux=)
+        std::unordered_set<uint32_t> forbidden_lbl;
+        std::unordered_set<uint32_t> forbidden_val;
+        std::unordered_map<uint32_t, ValueType> vtype;
+        struct CVal {
+            ValueType type = ValueType::Void;
+            uint64_t bits = 0u;
+        };
+        std::unordered_map<uint32_t, CVal> cval;
+        for (const auto& h : fn.outlined_helpers) {
+            forbidden_lbl.insert(h.entry_label);
+            for (uint32_t l : h.return_labels) forbidden_lbl.insert(l);
+            for (uint32_t v : h.out_vregs) forbidden_val.insert(v);
+        }
+        for (const Inst& ins : fn.insts) {
+            if (ins.dead) continue;
+            if (ins.op == Op::Branch) ++lbl_refs[ins.aux_id];
+            if (ins.op == Op::CondBranch) {
+                ++lbl_refs[ins.param_index];
+                ++lbl_refs[ins.aux_id];
+            }
+            if (ins.op == Op::Mov && ins.aux_id != 0u) {
+                ++phi_def_count[ins.aux_id];
+                vtype[ins.aux_id] = ins.type;
+            } else if (ins.id != 0u) {
+                vtype[ins.id] = ins.type;
+            }
+            for (uint32_t d : ins.vector_defs) {
+                if (d != 0u) vtype.emplace(d, ins.type);
+            }
+            if (ins.op == Op::ConstU32 && is_int_type(ins.type)) {
+                cval[ins.id] = CVal{ins.type, mask_w(ins.imm_bits, int_width(ins.type))};
+            }
+        }
+        uint32_t next_id = compute_max_inst_id(fn) + 1u;
+        std::unordered_set<uint32_t> base_const;
+        for (const auto& [id, cv] : cval) base_const.insert(id);
+
+        bool changed = false;
+        for (size_t h = 0u; h < n && !changed; ++h) {
+            const Inst& hl = fn.insts[h];
+            if (hl.dead || hl.op != Op::Label) continue;
+            const uint32_t H = hl.aux_id;
+            if (forbidden_lbl.count(H) || lbl_refs[H] != 2u) continue;
+            const size_t pbr = live_prev(h);
+            if (pbr >= n || fn.insts[pbr].op != Op::Branch || fn.insts[pbr].aux_id != H) continue;
+
+            // Body.
+            std::vector<size_t> body;
+            size_t c = live_next(h);
+            bool bad = false;
+            while (c < n) {
+                const Inst& b = fn.insts[c];
+                if (b.op == Op::Label || b.op == Op::Branch || b.op == Op::CondBranch ||
+                    b.op == Op::Return || b.op == Op::Discard) {
+                    break;
+                }
+                if (b.op == Op::Mov && b.aux_id != 0u) bad = true;      // phi copy inside body
+                if (b.op != Op::Mov && b.aux_id != 0u) bad = true;      // unknown aux semantics
+                if (b.op == Op::Param || b.op == Op::RayIntersect || b.op == Op::RogLock ||
+                    b.op == Op::RogUnlock || b.op == Op::Barrier) {
+                    bad = true;
+                }
+                if (forbidden_val.count(b.id)) bad = true;
+                body.push_back(c);
+                if (bad || body.size() > kMaxBodyInsts) break;
+                c = live_next(c);
+            }
+            if (bad || body.size() > kMaxBodyInsts || body.empty()) continue;
+            if (c >= n || fn.insts[c].op != Op::CondBranch || fn.insts[c].operands.size() != 1u) {
+                continue;
+            }
+            const Inst& cbr = fn.insts[c];
+            const size_t lpos = live_next(c);
+            if (lpos >= n || fn.insts[lpos].op != Op::Label) continue;
+            const uint32_t L = fn.insts[lpos].aux_id;
+            const bool latch_on_true = (cbr.param_index == L);
+            const bool latch_on_false = (cbr.aux_id == L);
+            if (latch_on_true == latch_on_false) continue;
+            const uint32_t E = latch_on_true ? cbr.aux_id : cbr.param_index;
+            if (E == H || E == L || forbidden_lbl.count(L) || lbl_refs[L] != 1u) continue;
+
+            // Latch: [mov tmp]* [mov(aux=P)]* ; br H
+            std::vector<size_t> latch;
+            size_t k = live_next(lpos);
+            while (k < n && fn.insts[k].op == Op::Mov && fn.insts[k].operands.size() == 1u) {
+                latch.push_back(k);
+                k = live_next(k);
+            }
+            if (k >= n || fn.insts[k].op != Op::Branch || fn.insts[k].aux_id != H) continue;
+            const size_t latch_br = k;
+
+            // Preheader copies: maximal run of Mov(aux != 0) directly before `br H`.
+            std::vector<size_t> pre;
+            {
+                size_t q = live_prev(pbr);
+                while (q < n && fn.insts[q].op == Op::Mov && fn.insts[q].aux_id != 0u &&
+                       fn.insts[q].operands.size() == 1u) {
+                    pre.push_back(q);
+                    q = live_prev(q);
+                }
+                std::reverse(pre.begin(), pre.end());
+            }
+            std::unordered_set<uint32_t> P;
+            for (size_t li : latch) {
+                if (fn.insts[li].aux_id != 0u) P.insert(fn.insts[li].aux_id);
+            }
+            std::unordered_map<uint32_t, uint32_t> cur;
+            for (size_t pi : pre) {
+                const uint32_t t = fn.insts[pi].aux_id;
+                if (!P.count(t) || cur.count(t)) {
+                    bad = true;
+                    break;
+                }
+                cur[t] = fn.insts[pi].operands[0];
+            }
+            if (bad || cur.size() != P.size() || P.empty()) continue;
+            for (uint32_t t : P) {
+                if (phi_def_count[t] != 2u || forbidden_val.count(t)) bad = true;
+            }
+            for (size_t li : latch) {
+                const Inst& m = fn.insts[li];
+                if (m.aux_id != 0u && P.count(m.aux_id) == 0u) bad = true;
+            }
+            if (bad) continue;
+
+            // Simulate.
+            std::vector<Inst> out;
+            std::unordered_map<uint32_t, uint64_t> bool_val; // folded ICmp results (0/1)
+            std::unordered_map<uint32_t, uint32_t> ren;
+            std::unordered_map<uint32_t, uint32_t> last_ren;
+            std::unordered_map<uint32_t, uint32_t> last_cur;
+            bool done = false;
+            auto map_op = [&](uint32_t o) -> uint32_t {
+                if (auto it = cur.find(o); it != cur.end()) return it->second;
+                if (auto it = ren.find(o); it != ren.end()) return it->second;
+                return o;
+            };
+            auto get_c = [&](uint32_t id, uint64_t* v, ValueType* t) -> bool {
+                auto it = cval.find(id);
+                if (it == cval.end()) return false;
+                *v = it->second.bits;
+                *t = it->second.type;
+                return true;
+            };
+            auto make_const = [&](Inst& ni, ValueType t, uint64_t bits) {
+                ni.op = Op::ConstU32;
+                ni.type = t;
+                ni.operands.clear();
+                ni.imm_bits = mask_w(bits, int_width(t));
+                ni.fast_math = false;
+                ni.flag = false;
+                ni.comp = 0u;
+                cval[ni.id] = CVal{t, ni.imm_bits};
+                vtype[ni.id] = t;
+            };
+            // Only unroll when it turns an IV-dependent operand of a shuffle / address computation
+            // into a compile-time constant (the shapes that cost real work per iteration:
+            // dynamic shuffle deltas, dynamically indexed loads). Loops whose IV only counts
+            // iterations are left alone so register pressure / occupancy stay unchanged.
+            bool benefit = false;
+            uint32_t trips = 0u;
+            for (; trips < kMaxTrips && !bad; ++trips) {
+                ren.clear();
+                for (size_t bi : body) {
+                    Inst ni = fn.insts[bi];
+                    const uint32_t old_id = ni.id;
+                    const Inst& orig = fn.insts[bi];
+                    for (uint32_t& o : ni.operands) o = map_op(o);
+                    // Tex unpack movs reuse the lane id already defined by the vector op's
+                    // `vector_defs` in this iteration; keep that 1:1 correspondence.
+                    if (old_id != 0u && ren.count(old_id)) {
+                        ni.id = ren[old_id];
+                    } else {
+                        ni.id = next_id++;
+                        if (old_id != 0u) ren[old_id] = ni.id;
+                    }
+                    for (uint32_t& d : ni.vector_defs) {
+                        if (d == 0u) continue;
+                        if (d == old_id) {
+                            d = ni.id;
+                            continue;
+                        }
+                        const uint32_t nd = next_id++;
+                        ren[d] = nd;
+                        vtype[nd] = vtype.count(d) ? vtype[d] : ni.type;
+                        d = nd;
+                    }
+                    if (ni.vector_def4 != 0u) {
+                        const uint32_t nd = next_id++;
+                        ren[ni.vector_def4] = nd;
+                        vtype[nd] = vtype.count(ni.vector_def4) ? vtype[ni.vector_def4] : ni.type;
+                        ni.vector_def4 = nd;
+                    }
+                    vtype[ni.id] = ni.type;
+                    if (ni.op == Op::ConstU32 && is_int_type(ni.type)) {
+                        cval[ni.id] = CVal{ni.type, mask_w(ni.imm_bits, int_width(ni.type))};
+                    }
+
+                    // Constant folding (integer only).
+                    uint64_t a = 0u, b = 0u;
+                    ValueType ta = ValueType::Void, tb = ValueType::Void;
+                    const size_t no = ni.operands.size();
+                    const bool ca = no >= 1u && get_c(ni.operands[0], &a, &ta);
+                    const bool cb = no >= 2u && get_c(ni.operands[1], &b, &tb);
+                    const uint32_t w = int_width(ni.type);
+                    switch (ni.op) {
+                        case Op::IAdd:
+                        case Op::ISub:
+                        case Op::IMul:
+                        case Op::BitAnd:
+                        case Op::BitOr:
+                        case Op::BitXor:
+                            if (no == 2u && ca && cb && is_int_type(ni.type)) {
+                                uint64_t r = 0u;
+                                if (ni.op == Op::IAdd) r = a + b;
+                                else if (ni.op == Op::ISub) r = a - b;
+                                else if (ni.op == Op::IMul) r = a * b;
+                                else if (ni.op == Op::BitAnd) r = a & b;
+                                else if (ni.op == Op::BitOr) r = a | b;
+                                else r = a ^ b;
+                                make_const(ni, ni.type, r);
+                            }
+                            break;
+                        case Op::Shl:
+                        case Op::Shr:
+                        case Op::AShr:
+                            if (no == 2u && ca && cb && is_int_type(ni.type) && b < w) {
+                                uint64_t r = 0u;
+                                if (ni.op == Op::Shl) r = a << b;
+                                else if (ni.op == Op::Shr) r = mask_w(a, w) >> b;
+                                else r = static_cast<uint64_t>(sext_w(a, w) >> b);
+                                make_const(ni, ni.type, r);
+                            }
+                            break;
+                        case Op::ZExt:
+                        case Op::ITrunc:
+                            if (no == 1u && ca && is_int_type(ni.type)) {
+                                make_const(ni, ni.type, mask_w(a, int_width(ta)));
+                            }
+                            break;
+                        case Op::SExt:
+                            if (no == 1u && ca && is_int_type(ni.type)) {
+                                make_const(ni, ni.type,
+                                           static_cast<uint64_t>(sext_w(a, int_width(ta))));
+                            }
+                            break;
+                        case Op::ICmp:
+                            if (no == 2u && ca && cb) {
+                                const uint32_t ow = int_width(ta);
+                                const bool uns = ni.flag;
+                                const int64_t sa = sext_w(a, ow), sb = sext_w(b, ow);
+                                const uint64_t ua = mask_w(a, ow), ub = mask_w(b, ow);
+                                bool r = false;
+                                switch (static_cast<CmpPred>(ni.comp)) {
+                                    case CmpPred::Lt: r = uns ? ua < ub : sa < sb; break;
+                                    case CmpPred::Le: r = uns ? ua <= ub : sa <= sb; break;
+                                    case CmpPred::Gt: r = uns ? ua > ub : sa > sb; break;
+                                    case CmpPred::Ge: r = uns ? ua >= ub : sa >= sb; break;
+                                    case CmpPred::Eq: r = ua == ub; break;
+                                    case CmpPred::Ne: r = ua != ub; break;
+                                }
+                                // Keep the instruction (its numeric encoding of `true` is a
+                                // codegen detail); only record the boolean for branch folding.
+                                bool_val[ni.id] = r ? 1u : 0u;
+                            }
+                            break;
+                        case Op::PtrAdd:
+                            if (no == 2u && cb && b < 0x80000000ull && ni.aux_id == 0u) {
+                                // ptr + sext32(off) with 0 <= off < 2^31  ==  ptr.add_imm off
+                                ni.op = Op::PtrAddImm;
+                                ni.operands = {ni.operands[0]};
+                                ni.offset_bytes += static_cast<int32_t>(b);
+                            }
+                            break;
+                        case Op::SimdOp:
+                            // shuffle_{up,down}[_and_fill](x, [fill,] 0) == x
+                            if ((ni.subop == static_cast<uint8_t>(SimdSubOp::ShuffleFillDown) ||
+                                 ni.subop == static_cast<uint8_t>(SimdSubOp::ShuffleFillUp)) &&
+                                no == 3u) {
+                                uint64_t d = 0u;
+                                ValueType td = ValueType::Void;
+                                if (get_c(ni.operands[2], &d, &td) && mask_w(d, int_width(td)) == 0u) {
+                                    ni.op = Op::Mov;
+                                    ni.subop = 0u;
+                                    ni.operands = {ni.operands[0]};
+                                }
+                            } else if ((ni.subop == static_cast<uint8_t>(SimdSubOp::ShuffleDown) ||
+                                        ni.subop == static_cast<uint8_t>(SimdSubOp::ShuffleUp)) &&
+                                       no == 2u) {
+                                uint64_t d = 0u;
+                                ValueType td = ValueType::Void;
+                                if (get_c(ni.operands[1], &d, &td) && mask_w(d, int_width(td)) == 0u) {
+                                    ni.op = Op::Mov;
+                                    ni.subop = 0u;
+                                    ni.operands = {ni.operands[0]};
+                                }
+                            }
+                            break;
+                        default:
+                            break;
+                    }
+                    if (!benefit) {
+                        if (orig.op == Op::PtrAdd && ni.op == Op::PtrAddImm) benefit = true;
+                        if (orig.op == Op::SimdOp || orig.op == Op::QuadOp ||
+                            orig.op == Op::LoadLocal || orig.op == Op::StoreLocal) {
+                            for (size_t oi = 0u; oi < orig.operands.size() && oi < no; ++oi) {
+                                if (!base_const.count(orig.operands[oi]) &&
+                                    cval.count(ni.operands[oi])) {
+                                    benefit = true;
+                                }
+                            }
+                            if (ni.op == Op::Mov && orig.op == Op::SimdOp) benefit = true;
+                        }
+                    }
+                    out.push_back(std::move(ni));
+                }
+                // Branch decision for this iteration.
+                const uint32_t cond = map_op(cbr.operands[0]);
+                uint64_t cv = 0u;
+                ValueType ct = ValueType::Void;
+                bool known = false;
+                if (auto it = bool_val.find(cond); it != bool_val.end()) {
+                    cv = it->second;
+                    known = true;
+                } else if (get_c(cond, &cv, &ct)) {
+                    known = true;
+                }
+                if (!known) {
+                    bad = true;
+                    break;
+                }
+                const bool take_true = cv != 0u;
+                if (take_true != latch_on_true) { // exit edge taken
+                    last_ren = ren;
+                    last_cur = cur;
+                    done = true;
+                    ++trips;
+                    break;
+                }
+                // Latch (parallel copies).
+                std::unordered_map<uint32_t, uint32_t> nxt = cur;
+                for (size_t li : latch) {
+                    const Inst& m = fn.insts[li];
+                    if (m.aux_id == 0u) {
+                        Inst ni = m;
+                        ni.operands = {map_op(m.operands[0])};
+                        ni.id = next_id++;
+                        ren[m.id] = ni.id;
+                        vtype[ni.id] = ni.type;
+                        if (auto cit = cval.find(ni.operands[0]); cit != cval.end()) {
+                            cval[ni.id] = cit->second;
+                        }
+                        out.push_back(std::move(ni));
+                    } else {
+                        nxt[m.aux_id] = map_op(m.operands[0]);
+                    }
+                }
+                cur = std::move(nxt);
+                if (out.size() > kMaxUnrolledInsts) {
+                    bad = true;
+                    break;
+                }
+            }
+            if (bad || !done || !benefit || out.size() > kMaxUnrolledInsts) continue;
+
+            // Rebuild: [.. pre) + unrolled + br E + (latch_br ..]
+            const size_t region_begin = pre.empty() ? pbr : pre.front();
+            std::vector<Inst> rebuilt;
+            rebuilt.reserve(n + out.size());
+            for (size_t i = 0u; i < region_begin; ++i) rebuilt.push_back(std::move(fn.insts[i]));
+            // Dead instructions between the preheader copies and the latch branch are dropped.
+            for (Inst& ni : out) rebuilt.push_back(std::move(ni));
+            {
+                Inst br{};
+                br.id = next_id++;
+                br.op = Op::Branch;
+                br.type = ValueType::Void;
+                br.aux_id = E;
+                rebuilt.push_back(br);
+            }
+            const size_t tail_begin = rebuilt.size();
+            for (size_t i = latch_br + 1u; i < n; ++i) rebuilt.push_back(std::move(fn.insts[i]));
+            // Rename uses outside the unrolled region to the last iteration's values.
+            for (size_t i = 0u; i < rebuilt.size(); ++i) {
+                if (i == region_begin) i = tail_begin; // skip the freshly unrolled copies
+                if (i >= rebuilt.size()) break;
+                Inst& ins = rebuilt[i];
+                if (ins.dead) continue;
+                for (uint32_t& o : ins.operands) {
+                    if (auto it = last_cur.find(o); it != last_cur.end()) o = it->second;
+                    else if (auto it2 = last_ren.find(o); it2 != last_ren.end()) o = it2->second;
+                }
+            }
+            fn.insts = std::move(rebuilt);
+            changed = true;
+        }
+        if (!changed) break;
+    }
+}
+
+/// Constant-branch folding (v50). The AIR reader resolves `function_constant`s to plain integer
+/// constants but keeps the `cbr` (e.g. Celosia `hasSecondaryTextures`, CA `fixed_frag` fc_*), which
+/// the codegen emitted as `mov rX, #c; cmps p0.x; br; jump; jump` plus the phi copies of the dead
+/// side. This pass:
+///   1. rewrites `cbr <const>` into `br <taken>`;
+///   2. kills blocks that became unreachable (outlined helper entry/return labels stay roots);
+///   3. merges `br L ; label L` when that branch is L's only reference;
+///   4. collapses phi targets left with a single `Mov(aux=T, x)` definition into `x`
+///      (a phi with one incoming value equals that value wherever it is live; x is required to be
+///      an ordinary SSA value, not another phi target / tex lane / helper export; copies out of
+/// Safe cross-block Loop-Invariant Code Motion (LICM) for single-preheader natural loops.
+/// Hoists pure, side-effect-free instructions from the loop header block (which dominates the
+/// entire loop) into the preheader directly before the entry `Branch(H)` when all operands
+/// are defined outside the loop body.
+void licm_pass(SnapFunction& fn) {
+    static const bool disabled = []() noexcept {
+        const char* v = std::getenv("SNAPMETAL_NO_LICM");
+        return v && v[0] == '1';
+    }();
+    if (disabled || fn.insts.empty()) return;
+
+    auto is_pure_hoistable_op = [](Op op, uint32_t aux_id) noexcept -> bool {
+        if (aux_id != 0u) return false;
+        switch (op) {
+            case Op::ConstF16:
+            case Op::ConstF32:
+            case Op::ConstU32:
+            case Op::PtrAddImm:
+            case Op::PtrAdd:
+            case Op::FAdd:
+            case Op::FSub:
+            case Op::FMul:
+            case Op::FNeg:
+            case Op::FAbs:
+            case Op::FMin:
+            case Op::FMax:
+            case Op::FMad:
+            case Op::IAdd:
+            case Op::ISub:
+            case Op::IMul:
+            case Op::BitAnd:
+            case Op::BitOr:
+            case Op::BitXor:
+            case Op::Shl:
+            case Op::Shr:
+            case Op::AShr:
+            case Op::SIToFP:
+            case Op::UIToFP:
+            case Op::FPToSI:
+            case Op::FPToUI:
+            case Op::FPTrunc:
+            case Op::FPExt:
+            case Op::SExt:
+            case Op::ZExt:
+            case Op::ITrunc:
+            case Op::Select:
+            case Op::ICmp:
+            case Op::FCmp:
+                return true;
+            default:
+                return false;
+        }
+    };
+
+    const size_t n = fn.insts.size();
+    std::unordered_map<uint32_t, uint32_t> lbl_refs;
+    std::unordered_set<uint32_t> forbidden_lbl;
+    std::unordered_set<uint32_t> phi_targets;
+    for (const auto& h : fn.outlined_helpers) {
+        forbidden_lbl.insert(h.entry_label);
+        for (uint32_t l : h.return_labels) forbidden_lbl.insert(l);
+    }
+    for (const Inst& ins : fn.insts) {
+        if (ins.dead) continue;
+        if (ins.op == Op::Branch) ++lbl_refs[ins.aux_id];
+        if (ins.op == Op::CondBranch) {
+            ++lbl_refs[ins.param_index];
+            ++lbl_refs[ins.aux_id];
+        }
+        if (ins.op == Op::Mov && ins.aux_id != 0u) {
+            phi_targets.insert(ins.aux_id);
+        }
+    }
+
+    auto live_prev = [&](size_t i) -> size_t {
+        while (i > 0u) {
+            --i;
+            if (!fn.insts[i].dead) return i;
+        }
+        return n;
+    };
+
+    std::unordered_map<size_t, std::vector<Inst>> insert_before;
+    std::vector<uint8_t> hoisted_flag(n, 0u);
+
+    for (size_t h = 0u; h < n; ++h) {
+        const Inst& hl = fn.insts[h];
+        if (hl.dead || hl.op != Op::Label) continue;
+        const uint32_t H = hl.aux_id;
+        if (forbidden_lbl.count(H) || lbl_refs[H] != 2u) continue;
+        const size_t pbr = live_prev(h);
+        if (pbr >= n || fn.insts[pbr].op != Op::Branch || fn.insts[pbr].aux_id != H) continue;
+
+        // Find the unique back-edge targeting H after h.
+        size_t latch = n;
+        for (size_t i = h + 1u; i < n; ++i) {
+            const Inst& ins = fn.insts[i];
+            if (ins.dead) continue;
+            if ((ins.op == Op::Branch && ins.aux_id == H) ||
+                (ins.op == Op::CondBranch && (ins.param_index == H || ins.aux_id == H))) {
+                latch = i;
+                break;
+            }
+        }
+        if (latch >= n || latch <= h + 1u) continue;
+
+        // Collect all values defined anywhere inside the loop [h..latch].
+        std::unordered_set<uint32_t> loop_defs;
+        for (size_t i = h + 1u; i <= latch; ++i) {
+            const Inst& ins = fn.insts[i];
+            if (ins.dead) continue;
+            if (ins.id != 0u) loop_defs.insert(ins.id);
+            if (ins.op == Op::Mov && ins.aux_id != 0u) loop_defs.insert(ins.aux_id);
+            for (uint32_t vd : ins.vector_defs) {
+                if (vd != 0u) loop_defs.insert(vd);
+            }
+            if (ins.vector_def4 != 0u) loop_defs.insert(ins.vector_def4);
+        }
+
+        // Collect candidate pure instructions in the header block (dominates all loop paths).
+        size_t hdr_end = h + 1u;
+        while (hdr_end <= latch) {
+            const Inst& ins = fn.insts[hdr_end];
+            if (!ins.dead &&
+                (ins.op == Op::Label || ins.op == Op::Branch || ins.op == Op::CondBranch ||
+                 ins.op == Op::Return || ins.op == Op::Discard)) {
+                break;
+            }
+            ++hdr_end;
+        }
+
+        // Fixed-point hoisting within the header block.
+        std::vector<size_t> to_hoist;
+        for (int iter = 0; iter < 4; ++iter) {
+            bool added = false;
+            for (size_t i = h + 1u; i < hdr_end; ++i) {
+                if (hoisted_flag[i]) continue;
+                const Inst& ins = fn.insts[i];
+                if (ins.dead || ins.id == 0u || phi_targets.count(ins.id)) continue;
+                if (!is_pure_hoistable_op(ins.op, ins.aux_id)) continue;
+                bool inv = true;
+                for (uint32_t op_id : ins.operands) {
+                    if (loop_defs.count(op_id) != 0u) {
+                        inv = false;
+                        break;
+                    }
+                }
+                if (inv) {
+                    hoisted_flag[i] = 1u;
+                    loop_defs.erase(ins.id);
+                    to_hoist.push_back(i);
+                    added = true;
+                }
+            }
+            if (!added) break;
+        }
+        if (!to_hoist.empty()) {
+            std::sort(to_hoist.begin(), to_hoist.end());
+            auto& dst_vec = insert_before[pbr];
+            for (size_t idx : to_hoist) {
+                dst_vec.push_back(fn.insts[idx]);
+                fn.insts[idx].dead = true;
+            }
+        }
+    }
+
+    if (!insert_before.empty()) {
+        std::vector<Inst> rebuilt;
+        rebuilt.reserve(fn.insts.size() + 32u);
+        for (size_t i = 0u; i < fn.insts.size(); ++i) {
+            if (auto it = insert_before.find(i); it != insert_before.end()) {
+                for (Inst& hi : it->second) rebuilt.push_back(std::move(hi));
+            }
+            if (!fn.insts[i].dead) rebuilt.push_back(std::move(fn.insts[i]));
+        }
+        fn.insts = std::move(rebuilt);
+    }
+}
+
+///      tex lanes are kept because they let the RA release the vec4 group early).
+/// Only runs on functions that actually contain a constant `cbr`, so other shaders are untouched.
+void fold_const_branches_pass(SnapFunction& fn) {
+    static const bool disabled = []() noexcept {
+        const char* v = std::getenv("SNAPMETAL_NO_CBR_FOLD");
+        return v && v[0] == '1';
+    }();
+    if (disabled || fn.insts.empty()) return;
+
+    std::unordered_map<uint32_t, uint64_t> int_const;
+    for (const Inst& ins : fn.insts) {
+        if (ins.dead || ins.op != Op::ConstU32) continue;
+        if (ins.type == ValueType::Ptr64 || is_float_type(ins.type)) continue;
+        int_const[ins.id] = ins.imm_bits;
+    }
+    bool any = false;
+    for (Inst& ins : fn.insts) {
+        if (ins.dead || ins.op != Op::CondBranch || ins.operands.size() != 1u) continue;
+        auto it = int_const.find(ins.operands[0]);
+        if (it == int_const.end()) continue;
+        const uint32_t bits = static_cast<uint32_t>(it->second & 0xffffffffull);
+        const uint32_t taken = (bits != 0u) ? ins.param_index : ins.aux_id;
+        ins.op = Op::Branch;
+        ins.operands.clear();
+        ins.aux_id = taken;
+        ins.param_index = 0u;
+        any = true;
+    }
+    if (!any) return;
+
+    std::unordered_set<uint32_t> helper_lbl;
+    std::unordered_set<uint32_t> helper_out;
+    for (const auto& h : fn.outlined_helpers) {
+        helper_lbl.insert(h.entry_label);
+        for (uint32_t l : h.return_labels) helper_lbl.insert(l);
+        for (uint32_t v : h.out_vregs) helper_out.insert(v);
+    }
+
+    // 2. Reachability over blocks (block = run of insts starting at index 0 or a Label).
+    const size_t n = fn.insts.size();
+    std::unordered_map<uint32_t, size_t> lbl_idx;
+    for (size_t i = 0u; i < n; ++i) {
+        if (!fn.insts[i].dead && fn.insts[i].op == Op::Label) lbl_idx[fn.insts[i].aux_id] = i;
+    }
+    std::vector<uint8_t> reach(n, 0u);
+    std::vector<size_t> work;
+    auto push = [&](size_t i) {
+        if (i < n && !reach[i]) {
+            reach[i] = 1u;
+            work.push_back(i);
+        }
+    };
+    push(0u);
+    for (uint32_t l : helper_lbl) {
+        if (auto it = lbl_idx.find(l); it != lbl_idx.end()) push(it->second);
+    }
+    while (!work.empty()) {
+        size_t i = work.back();
+        work.pop_back();
+        // Walk the block from i until a terminator or the next label (fallthrough).
+        const size_t start = i;
+        for (; i < n; ++i) {
+            const Inst& ins = fn.insts[i];
+            if (ins.dead) continue;
+            if (ins.op == Op::Label && i != start) {
+                push(i);
+                break;
+            }
+            reach[i] = 1u;
+            if (ins.op == Op::Branch) {
+                if (auto it = lbl_idx.find(ins.aux_id); it != lbl_idx.end()) push(it->second);
+                break;
+            }
+            if (ins.op == Op::CondBranch) {
+                if (auto it = lbl_idx.find(ins.param_index); it != lbl_idx.end()) push(it->second);
+                if (auto it = lbl_idx.find(ins.aux_id); it != lbl_idx.end()) push(it->second);
+                break;
+            }
+            if (ins.op == Op::Return) break;
+        }
+    }
+    for (size_t i = 0u; i < n; ++i) {
+        if (!reach[i] && !fn.insts[i].dead) fn.insts[i].dead = true;
+    }
+
+    // 3. Merge `br L ; label L` when that is L's only reference.
+    {
+        std::unordered_map<uint32_t, uint32_t> refs;
+        for (const Inst& ins : fn.insts) {
+            if (ins.dead) continue;
+            if (ins.op == Op::Branch) ++refs[ins.aux_id];
+            if (ins.op == Op::CondBranch) {
+                ++refs[ins.param_index];
+                ++refs[ins.aux_id];
+            }
+        }
+        size_t prev = n;
+        for (size_t i = 0u; i < n; ++i) {
+            Inst& ins = fn.insts[i];
+            if (ins.dead) continue;
+            if (ins.op == Op::Label && prev < n) {
+                Inst& p = fn.insts[prev];
+                if (p.op == Op::Branch && p.aux_id == ins.aux_id && refs[ins.aux_id] == 1u &&
+                    !helper_lbl.count(ins.aux_id)) {
+                    p.dead = true;
+                    ins.dead = true;
+                    prev = n;
+                    continue;
+                }
+            }
+            prev = i;
+        }
+    }
+
+    // 4. Single-definition phi targets -> their source.
+    {
+        std::unordered_map<uint32_t, uint32_t> def_cnt;
+        std::unordered_map<uint32_t, size_t> def_at;
+        std::unordered_set<uint32_t> tex_lane;
+        std::unordered_map<uint32_t, ValueType> vty;
+        for (size_t i = 0u; i < n; ++i) {
+            const Inst& ins = fn.insts[i];
+            if (ins.dead) continue;
+            if (ins.op == Op::Mov && ins.aux_id != 0u) {
+                ++def_cnt[ins.aux_id];
+                def_at[ins.aux_id] = i;
+            } else if (ins.id != 0u) {
+                vty[ins.id] = ins.type;
+            }
+            if (has_multi_def_lanes(ins)) {
+                for (uint32_t d : ins.vector_defs) {
+                    if (d != 0u) tex_lane.insert(d);
+                }
+                if (ins.vector_def4 != 0u) tex_lane.insert(ins.vector_def4);
+            }
+        }
+        // Any id that is (also) defined as a regular instruction is not a pure phi target.
+        std::unordered_map<uint32_t, uint32_t> repl;
+        for (const auto& [t, c] : def_cnt) {
+            if (c != 1u || helper_out.count(t) || tex_lane.count(t) || vty.count(t)) continue;
+            const Inst& m = fn.insts[def_at[t]];
+            if (m.operands.size() != 1u) continue;
+            const uint32_t x = m.operands[0];
+            if (x == 0u || x == t || def_cnt.count(x) || helper_out.count(x)) continue;
+            // A copy out of a vec4 tex/fetch result lets the RA free the whole vec4 group early;
+            // forwarding the lane would keep all four registers live (measured on Celosia
+            // fc0=0: fr 6->8, hr 12->16), so those copies are kept.
+            if (tex_lane.count(x)) continue;
+            auto vit = vty.find(x);
+            if (vit == vty.end() || vit->second != m.type) continue;
+            repl[t] = x;
+        }
+        if (!repl.empty()) {
+            for (Inst& ins : fn.insts) {
+                if (ins.dead) continue;
+                if (ins.op == Op::Mov && ins.aux_id != 0u && repl.count(ins.aux_id)) {
+                    ins.dead = true;
+                    continue;
+                }
+                for (uint32_t& o : ins.operands) {
+                    if (auto it = repl.find(o); it != repl.end()) o = it->second;
+                }
+            }
+        }
+    }
+}
+
 void fuse_fma_pass(SnapFunction& fn) {
     const uint32_t max_id = compute_max_inst_id(fn);
     std::vector<uint32_t> use_count(static_cast<size_t>(max_id) + 1u, 0u);
@@ -1052,6 +1874,40 @@ void dce_pass(SnapFunction& fn) {
             if (use_count[op_id] > 0u) --use_count[op_id];
         }
     };
+    // Dead component unpack movs of 2D/3D sample/fetch results (v50, from the 2026-12-13
+    // gpuperf prototype). For exactly these five ops the codegen narrows a sample whose only
+    // live lane is .x to wrmask=.x (`scalar_tex_ids`), and lanes 1..3 then leave `tex_group_of`,
+    // so their unpack Movs were emitted as real `mov hrN, hrM.x` copies into dead registers.
+    // Removing an unused lane Mov never changes the scalar/vec4 decision (that decision only
+    // looks at operand uses, which a zero-use Mov has none of), and for vec4 groups the lane Mov
+    // is a no-op in codegen anyway. Lane 0 is kept (it names the group), as are lanes exported
+    // by outlined helpers (their liveness is tracked through `out_vregs`, not operands).
+    std::vector<uint8_t> tex_lane_killable(cap, 0u);
+    std::unordered_map<uint32_t, std::array<uint32_t, 3>> tex_lane_siblings; // lane -> lanes 1..3
+    {
+        std::unordered_set<uint32_t> helper_out;
+        for (const auto& h : fn.outlined_helpers) {
+            for (uint32_t v : h.out_vregs) helper_out.insert(v);
+        }
+        for (const Inst& ins : fn.insts) {
+            if (ins.dead) continue;
+            if (ins.op != Op::TexSample3D && ins.op != Op::TexSample3DLod &&
+                ins.op != Op::TexSample2D && ins.op != Op::TexSample2DLod &&
+                ins.op != Op::TexFetch2D) {
+                continue;
+            }
+            const std::array<uint32_t, 3> sib = {ins.vector_defs[1], ins.vector_defs[2],
+                                                 ins.vector_defs[3]};
+            for (uint8_t c = 1u; c < 4u; ++c) {
+                const uint32_t lid = ins.vector_defs[c];
+                if (lid != 0u && lid < cap && lid != ins.id && lid != ins.vector_defs[0] &&
+                    !helper_out.count(lid)) {
+                    tex_lane_killable[lid] = 1u;
+                    tex_lane_siblings[lid] = sib;
+                }
+            }
+        }
+    }
     for (int iter = 0; iter < 64; ++iter) {
         bool changed = false;
         // Walk backwards so arbitrarily deep acyclic dead chains collapse in a single pass
@@ -1082,6 +1938,25 @@ void dce_pass(SnapFunction& fn) {
                     }
                     changed = true;
                 }
+                continue;
+            }
+            // Only when ALL of lanes 1..3 are unused (the sample becomes wrmask=.x and these Movs
+            // are real copies); unused lanes of a vec4 group are free no-ops in codegen and are
+            // kept so the SnapIR scheduler's order (and thus the output) stays unchanged.
+            auto all_hi_lanes_unused = [&](uint32_t lid) -> bool {
+                auto it = tex_lane_siblings.find(lid);
+                if (it == tex_lane_siblings.end()) return false;
+                for (uint32_t s2 : it->second) {
+                    if (s2 != 0u && s2 < cap && use_count[s2] != 0u) return false;
+                }
+                return true;
+            };
+            if (ins.op == Op::Mov && ins.aux_id == 0u && ins.id < cap &&
+                tex_lane_killable[ins.id] != 0u && use_count[ins.id] == 0u &&
+                all_hi_lanes_unused(ins.id)) {
+                ins.dead = true;
+                drop_operands(ins);
+                changed = true;
                 continue;
             }
             if (has_side_effect(ins, fn.stage, is_tex_def)) continue;
@@ -3378,7 +4253,7 @@ bool compile_ir3_impl(SnapFunction fn,
     // are bulk-loaded in 4-vec4-aligned chunks ONCE per wave in the A750 early preamble instead
     // of per-pixel scalar `ldg` + `(sy)` (`ir3-cat6.xml` `ldc.k` loads any count, 4-vec4 aligned;
     // e.g. Liquid Glass `GlassBackgroundUniforms` is 288 B -> `ldc.20.k`, proven on A750 silicon).
-    constexpr uint32_t kMaxPromotedUboBytes = 512u; // <= 32 vec4s per single ldc.k
+    constexpr uint32_t kMaxPromotedUboBytes = 1024u; // <= 64 vec4s per single ldc.k
     struct PromotedLoadSpec {
         uint32_t promo_idx = 0u;   // index into out_shader->promoted_ubos
         uint32_t byte_offset = 0u; // byte offset within that Metal buffer
@@ -3472,7 +4347,7 @@ bool compile_ir3_impl(SnapFunction fn,
                 if (out_shader->promoted_ubos.size() >= 14u) break; // Reserve ST6_UBO #15 for per-bin GMEM tile consts
                 const uint32_t raw_v4 = (sc.max_end_byte + 15u) / 16u;
                 const uint32_t aligned_v4 = (raw_v4 + 3u) & ~3u; // 4-vec4 aligned for A750 ldc.k
-                if (raw_v4 == 0u || aligned_v4 > 32u || aligned_v4 > promo_budget_v4) continue;
+                if (raw_v4 == 0u || aligned_v4 > 64u || aligned_v4 > promo_budget_v4) continue;
                 promo_budget_v4 -= aligned_v4;
                 const uint32_t pidx = static_cast<uint32_t>(out_shader->promoted_ubos.size());
                 PromotedUboInfo pu{};
@@ -3673,6 +4548,259 @@ bool compile_ir3_impl(SnapFunction fn,
                             fn.insts = std::move(rebuilt);
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // Vectorize contiguous scalar global loads (`ldg.4`/`ldg.2`) and stores (`stg.4`/`stg.2`)
+    // AFTER UBO preamble promotion so promoted constant loads stay in `ldc.k` while remaining
+    // device/SSBO/dynamic-offset global loads and stores coalesce into wide Cat6 vector ops!
+    {
+        static const bool no_vec_gmem = []() noexcept {
+            const char* v = std::getenv("SNAPMETAL_NO_VEC_GMEM");
+            return v && v[0] == '1';
+        }();
+        if (!no_vec_gmem && !fn.insts.empty()) {
+            std::unordered_map<uint32_t, ValueType> cur_vtypes;
+            std::unordered_set<uint32_t> phi_tgts;
+            for (const Inst& ins : fn.insts) {
+                if (ins.dead) continue;
+                if (ins.id != 0u) cur_vtypes[ins.id] = ins.type;
+                if (ins.op == Op::Mov && ins.aux_id != 0u) phi_tgts.insert(ins.aux_id);
+            }
+            auto is_bb_barrier = [](Op op) noexcept -> bool {
+                switch (op) {
+                    case Op::Label:
+                    case Op::Branch:
+                    case Op::CondBranch:
+                    case Op::Return:
+                    case Op::Discard:
+                    case Op::Barrier:
+                    case Op::AtomicGlobal:
+                    case Op::AtomicLocal:
+                        return true;
+                    default:
+                        return false;
+                }
+            };
+            auto elem_stride = [](const Inst& ins, ValueType ty) noexcept -> int32_t {
+                if (ins.flag || ty == ValueType::Ptr64 || ty == ValueType::Void) return 0;
+                return is_half_type(ty) ? 2 : 4;
+            };
+
+            const size_t n = fn.insts.size();
+            for (size_t i = 0u; i < n; ++i) {
+                Inst& head = fn.insts[i];
+                if (head.dead) continue;
+
+                // 1. Coalesce 4 or 2 contiguous LoadGlobals into a single multi-def LoadGlobal.
+                if (head.op == Op::LoadGlobal && head.operands.size() == 1u &&
+                    !has_multi_def_lanes(head) && promoted_load_specs.count(head.id) == 0u &&
+                    phi_tgts.count(head.id) == 0u) {
+                    const int32_t stride = elem_stride(head, head.type);
+                    if (stride == 0 || head.offset_bytes < 0 || head.offset_bytes > 4080 ||
+                        (head.offset_bytes % stride) != 0) {
+                        continue;
+                    }
+                    const uint32_t base_ptr = head.operands[0];
+                    const bool head_half = is_half_type(head.type);
+                    std::vector<size_t> grp = {i};
+                    std::unordered_set<uint32_t> grp_ids = {head.id};
+                    // Look ahead within a tight local window (<= 16 insts) in the same BB
+                    // so we coalesce contiguous vector loads without ballooning live ranges.
+                    const size_t look_end = std::min(n, i + 16u);
+                    for (size_t j = i + 1u; j < look_end && grp.size() < 4u; ++j) {
+                        const Inst& cand = fn.insts[j];
+                        if (cand.dead) continue;
+                        if (is_bb_barrier(cand.op) || cand.op == Op::StoreGlobal) break;
+                        // Stop if any instruction between uses an already-grouped load value
+                        // (Wait: since all grouped loads will execute at `head`, reading them
+                        // after `head` is SAFE! We only need to stop if `base_ptr` is redefined
+                        // or if a store/barrier could alias memory!)
+                        if (cand.id == base_ptr || (cand.op == Op::Mov && cand.aux_id == base_ptr)) {
+                            break;
+                        }
+                        if (cand.op == Op::LoadGlobal && cand.operands.size() == 1u &&
+                            !has_multi_def_lanes(cand) &&
+                            promoted_load_specs.count(cand.id) == 0u &&
+                            phi_tgts.count(cand.id) == 0u &&
+                            cand.operands[0] == base_ptr &&
+                            !cand.flag && is_half_type(cand.type) == head_half &&
+                            cand.type == head.type) {
+                            const int32_t want_off =
+                                head.offset_bytes + static_cast<int32_t>(grp.size()) * stride;
+                            if (cand.offset_bytes == want_off) {
+                                grp.push_back(j);
+                                grp_ids.insert(cand.id);
+                            }
+                        }
+                    }
+                    const size_t vec_len = (grp.size() == 4u) ? 4u : ((grp.size() >= 2u) ? 2u : 0u);
+                    if (vec_len >= 2u) {
+                        head.vector_defs = {0u, 0u, 0u, 0u};
+                        for (size_t k = 0u; k < vec_len; ++k) {
+                            head.vector_defs[k] = fn.insts[grp[k]].id;
+                            if (k > 0u) fn.insts[grp[k]].dead = true;
+                        }
+                    }
+                    continue;
+                }
+
+                // 2. Coalesce 4 or 2 contiguous StoreGlobals into a single multi-operand StoreGlobal.
+                if (head.op == Op::StoreGlobal && head.operands.size() == 2u) {
+                    const ValueType head_ty =
+                        cur_vtypes.count(head.operands[1]) ? cur_vtypes.at(head.operands[1]) : head.type;
+                    const int32_t stride = elem_stride(head, head_ty);
+                    if (stride == 0 || head.offset_bytes < 0 || head.offset_bytes > 4080 ||
+                        (head.offset_bytes % stride) != 0) {
+                        continue;
+                    }
+                    const uint32_t base_ptr = head.operands[0];
+                    const bool head_half = is_half_type(head_ty);
+                    std::vector<size_t> grp = {i};
+                    // Require adjacent StoreGlobals (no intervening loads/stores/barriers or value defs
+                    // needed by later stores in the group) so hoisting the combined store to `grp.back()`
+                    // preserves exact operand availability and memory order!
+                    std::unordered_set<uint32_t> between_defs;
+                    const size_t look_end_st = std::min(n, i + 16u);
+                    for (size_t j = i + 1u; j < look_end_st && grp.size() < 4u; ++j) {
+                        const Inst& cand = fn.insts[j];
+                        if (cand.dead) continue;
+                        if (is_bb_barrier(cand.op) || cand.op == Op::LoadGlobal) break;
+                        if (cand.op == Op::StoreGlobal) {
+                            if (cand.operands.size() != 2u || cand.operands[0] != base_ptr || cand.flag) {
+                                break;
+                            }
+                            const ValueType cty =
+                                cur_vtypes.count(cand.operands[1]) ? cur_vtypes.at(cand.operands[1]) : cand.type;
+                            const int32_t want_off =
+                                head.offset_bytes + static_cast<int32_t>(grp.size()) * stride;
+                            if (is_half_type(cty) == head_half && elem_stride(cand, cty) == stride &&
+                                cand.offset_bytes == want_off) {
+                                grp.push_back(j);
+                                continue;
+                            }
+                            break;
+                        }
+                        // Pure non-memory ALU instruction between stores: safe as long as we emit
+                        // the combined vectorized store at `grp.back()` and `base_ptr` is unchanged!
+                        if (cand.id == base_ptr || (cand.op == Op::Mov && cand.aux_id == base_ptr)) {
+                            break;
+                        }
+                        // Don't move a store past an instruction that redefines a value already queued.
+                        bool clobbers = false;
+                        for (size_t gi : grp) {
+                            const uint32_t v = fn.insts[gi].operands[1];
+                            if (cand.id == v || (cand.op == Op::Mov && cand.aux_id == v)) {
+                                clobbers = true;
+                                break;
+                            }
+                        }
+                        if (clobbers) break;
+                        if (cand.id != 0u) between_defs.insert(cand.id);
+                    }
+                    const size_t vec_len = (grp.size() == 4u) ? 4u : ((grp.size() >= 2u) ? 2u : 0u);
+                    if (vec_len >= 2u) {
+                        Inst& tail = fn.insts[grp[vec_len - 1u]];
+                        std::vector<uint32_t> new_ops;
+                        new_ops.reserve(1u + vec_len);
+                        new_ops.push_back(base_ptr);
+                        for (size_t k = 0u; k < vec_len; ++k) {
+                            new_ops.push_back(fn.insts[grp[k]].operands[1]);
+                            if (k + 1u < vec_len) fn.insts[grp[k]].dead = true;
+                        }
+                        tail.offset_bytes = head.offset_bytes;
+                        tail.operands = std::move(new_ops);
+                    }
+                }
+            }
+        }
+    }
+
+    // Expanded A750 EARLYPREAMBLE candidate detection:
+    // Identify up to 16 uniform 32-bit BB0 scalar arithmetic instructions whose operands are
+    // strictly UBO-promoted constants (`direct_c32`), immediate 32-bit constants, or earlier
+    // preamble-hoisted shared expressions. Assigned to shared registers `r50.x..r53.w` (0 per-fiber
+    // GPRs, keeping `full_reg_footprint` strictly within THREAD128 limits!).
+    struct PreambleHoistSpec {
+        size_t inst_idx = 0u;
+        uint32_t id = 0u;
+        ir3::Reg shared_reg{};
+    };
+    std::vector<PreambleHoistSpec> preamble_hoisted;
+    std::unordered_map<uint32_t, ir3::Reg> preamble_hoisted_regs;
+    {
+        static const bool expand_preamble = []() noexcept {
+            const char* v = std::getenv("SNAPMETAL_EXPAND_PREAMBLE");
+            return v && v[0] == '1';
+        }();
+        if (expand_preamble &&
+            (fn.stage == ShaderStage::Vertex || fn.stage == ShaderStage::Fragment ||
+             is_compute_like_stage(fn.stage))) {
+            std::unordered_set<uint32_t> phi_tgts;
+            std::unordered_set<uint32_t> const32_ids;
+            std::unordered_set<uint32_t> ubo_c32_ids;
+            for (const auto& [vid, spec] : promoted_load_specs) {
+                if (spec.direct_c32) ubo_c32_ids.insert(vid);
+            }
+            for (const Inst& ins : fn.insts) {
+                if (ins.dead) continue;
+                if (ins.op == Op::Mov && ins.aux_id != 0u) phi_tgts.insert(ins.aux_id);
+                if ((ins.op == Op::ConstF32 || ins.op == Op::ConstU32) &&
+                    ins.type != ValueType::Ptr64 && !is_half_type(ins.type)) {
+                    const32_ids.insert(ins.id);
+                }
+            }
+            auto is_preamble_alu = [](Op op) noexcept -> bool {
+                switch (op) {
+                    case Op::FAdd:
+                    case Op::FSub:
+                    case Op::FMul:
+                    case Op::IAdd:
+                    case Op::ISub:
+                    case Op::BitAnd:
+                    case Op::BitOr:
+                    case Op::BitXor:
+                    case Op::Shl:
+                    case Op::Shr:
+                        return true;
+                    default:
+                        return false;
+                }
+            };
+            // Only hoist in entry BB (before first Label/Branch/CondBranch) so dominance is trivial.
+            for (size_t i = 0u; i < fn.insts.size() && preamble_hoisted.size() < 16u; ++i) {
+                const Inst& ins = fn.insts[i];
+                if (ins.dead) continue;
+                if (ins.op == Op::Label || ins.op == Op::Branch || ins.op == Op::CondBranch ||
+                    ins.op == Op::Return || ins.op == Op::Discard) {
+                    break;
+                }
+                if (ins.id == 0u || ins.aux_id != 0u || phi_tgts.count(ins.id) ||
+                    ins.type == ValueType::Ptr64 || ins.type == ValueType::Void ||
+                    is_half_type(ins.type) || ins.operands.size() != 2u ||
+                    !is_preamble_alu(ins.op)) {
+                    continue;
+                }
+                bool all_uniform = true;
+                bool touches_ubo_or_hoisted = false;
+                for (uint32_t op_id : ins.operands) {
+                    if (ubo_c32_ids.count(op_id) || preamble_hoisted_regs.count(op_id)) {
+                        touches_ubo_or_hoisted = true;
+                    } else if (!const32_ids.count(op_id)) {
+                        all_uniform = false;
+                        break;
+                    }
+                }
+                if (all_uniform && touches_ubo_or_hoisted) {
+                    const uint32_t slot = static_cast<uint32_t>(preamble_hoisted.size());
+                    // Shared registers r50.x..r53.w (r48=WGID, r49=SIMD movmsk scratch).
+                    const ir3::Reg sreg = ir3::make_shared_reg(
+                        static_cast<uint8_t>(2u + (slot >> 2u)),
+                        static_cast<uint8_t>(slot & 0x3u));
+                    preamble_hoisted.push_back(PreambleHoistSpec{i, ins.id, sreg});
+                    preamble_hoisted_regs[ins.id] = sreg;
                 }
             }
         }
@@ -3920,6 +5048,26 @@ bool compile_ir3_impl(SnapFunction fn,
             if (ins.type != ValueType::Void) {
                 val_types[ins.id] = ins.type;
                 var_class[ins.id] = classify_val(ins.type);
+            }
+            continue;
+        }
+        if (preamble_hoisted_regs.count(ins.id) != 0u) {
+            val_types[ins.id] = ins.type;
+            continue;
+        }
+        if (ins.op == Op::LoadGlobal && has_multi_def_lanes(ins)) {
+            const bool is_h = is_half_type(ins.type);
+            const bool needs_vec4 = (ins.vector_defs[2] != 0u || ins.vector_defs[3] != 0u);
+            var_class[ins.id] = is_h
+                                    ? VarClass::HalfVec4
+                                    : (needs_vec4 ? VarClass::FullVec4 : VarClass::FullPtr64);
+            val_types[ins.id] = ins.type;
+            for (uint8_t c = 0u; c < 4u; ++c) {
+                const uint32_t lid = ins.vector_defs[c];
+                if (lid != 0u) {
+                    tex_group_of[lid] = ins.id;
+                    val_types[lid] = ins.type;
+                }
             }
             continue;
         }
@@ -5659,7 +6807,8 @@ bool compile_ir3_impl(SnapFunction fn,
         if (is_tex_vec4_op(ins.op) || has_multi_def_lanes(ins)) {
             auto bit = allocs.find(ins.id);
             if (bit == allocs.end()) continue;
-            const ir3::Reg base = bit->second.reg;
+            const RegAlloc base_alloc = bit->second;
+            const ir3::Reg base = base_alloc.reg;
             const bool is_h = base.is_half();
             const bool is_ptr2 = (var_class.count(ins.id) &&
                                   var_class.at(ins.id) == VarClass::FullPtr64);
@@ -5669,7 +6818,7 @@ bool compile_ir3_impl(SnapFunction fn,
                 if (lid == 0u) continue;
                 RegAlloc ra{};
                 if (is_ptr2) {
-                    ra.reg = (c == 0u) ? bit->second.reg : bit->second.hi_reg;
+                    ra.reg = (c == 0u) ? base_alloc.reg : base_alloc.hi_reg;
                 } else if (is_scalar_tex) {
                     if (c != 0u) continue;
                     ra.reg = base;
@@ -5685,6 +6834,9 @@ bool compile_ir3_impl(SnapFunction fn,
         if (auto rit = allocs.find(root_id); rit != allocs.end()) {
             allocs[alias_id] = rit->second;
         }
+    }
+    for (const PreambleHoistSpec& ph : preamble_hoisted) {
+        allocs[ph.id] = RegAlloc{ph.shared_reg, ir3::Reg{}};
     }
 
     // Pass 2C: Build exact per-instruction and per-BB live register masks for scratch & constants.
@@ -7333,18 +8485,18 @@ bool compile_ir3_impl(SnapFunction fn,
     };
 
     // Adreno 750 (`a7xx_gen3`, `load_shader_consts_via_preamble = True`): load UBO #0, all promoted
-    // UBOs #1..#14, and optional Fragment per-bin GMEM tile consts (UBO #15) via `ldc.k` in preamble.
+    // UBOs #1..#14, optional Fragment per-bin GMEM tile consts (UBO #15) via `ldc.k`, AND evaluate
+    // uniform scalar arithmetic into shared registers `r50.x..r53.w` ONCE per wave in the preamble!
     if (fn.stage == ShaderStage::Vertex || fn.stage == ShaderStage::Fragment ||
         is_compute_like_stage(fn.stage)) {
         const uint32_t num_ubo_loads =
             (ubo0_vec4s > 0u ? 1u : 0u) +
             static_cast<uint32_t>(out_shader->promoted_ubos.size()) +
             (frag_ubo15_tile_consts ? 1u : 0u);
-        if (num_ubo_loads > 0u) {
-            const int32_t shps_rel = static_cast<int32_t>(2u + num_ubo_loads * 3u + 1u);
-            const int32_t getone_rel = shps_rel - 1;
-            out_shader->code.push_back(ir3::emit_shps(shps_rel));
-            out_shader->code.push_back(ir3::emit_getone(getone_rel));
+        if (num_ubo_loads > 0u || !preamble_hoisted.empty()) {
+            const size_t shps_idx = out_shader->code.size();
+            out_shader->code.push_back(ir3::emit_shps(0));
+            out_shader->code.push_back(ir3::emit_getone(0));
             // Batch all preamble `ldc.k` loads in flight before the single `(sy)(ss)shpe`:
             // `(ss)` on subsequent `mova1.u a1.x` resolves the `a1.x` WAR hazard once the prior
             // `ldc.k` has consumed `a1.x` without waiting for DRAM completion (`(sy)`).
@@ -7368,7 +8520,100 @@ bool compile_ir3_impl(SnapFunction fn,
                 const uint16_t a1_dwords = static_cast<uint16_t>(out_shader->tile_const_vec4 * 4u);
                 emit_preamble_ldc(a1_dwords, 4u, 15u);
             }
+            // Evaluate hoisted uniform scalar expressions into shared registers r50.x..r53.w!
+            if (!preamble_hoisted.empty()) {
+                bool waited_ldc_sy = !issued_ldc;
+                std::unordered_set<uint8_t> written_shared_ids;
+                auto make_preamble_src = [&](uint32_t vid, bool is_fp,
+                                             bool* needs_ss, ir3::Reg scratch_sreg,
+                                             bool* used_scratch) -> ir3::MultiSrc {
+                    if (auto hit = preamble_hoisted_regs.find(vid); hit != preamble_hoisted_regs.end()) {
+                        if (written_shared_ids.count(hit->second.encoded_id())) *needs_ss = true;
+                        return ir3::MultiSrc::from_gpr(hit->second);
+                    }
+                    if (auto pcit = promoted_const_cids.find(vid); pcit != promoted_const_cids.end()) {
+                        return ir3::MultiSrc::from_const(pcit->second.first);
+                    }
+                    if (is_fp) {
+                        uint16_t cid = 0u;
+                        bool neg = false;
+                        if (try_const_pool_f32(vid, &cid, &neg)) {
+                            ir3::MultiSrc ms = ir3::MultiSrc::from_const(cid);
+                            if (neg) ms.mod = ir3::SrcMod::Neg;
+                            return ms;
+                        }
+                    } else {
+                        uint16_t cid = 0u;
+                        if (try_const_pool_u32(vid, &cid)) {
+                            return ir3::MultiSrc::from_const(cid);
+                        }
+                    }
+                    auto cit = const_defs.find(vid);
+                    const uint32_t raw =
+                        (cit != const_defs.end()) ? static_cast<uint32_t>(cit->second.imm_bits & 0xffffffffull) : 0u;
+                    if (!is_fp && static_cast<int32_t>(raw) >= -1024 && static_cast<int32_t>(raw) <= 1023) {
+                        return ir3::MultiSrc::from_imm11(static_cast<int32_t>(raw));
+                    }
+                    // Materialize arbitrary 32-bit constant into scratch shared register r54.x/y.
+                    out_shader->code.push_back(ir3::emit_mov_imm(
+                        scratch_sreg, is_fp ? ir3::DataType::F32 : ir3::DataType::U32, raw));
+                    *used_scratch = true;
+                    *needs_ss = true;
+                    return ir3::MultiSrc::from_gpr(scratch_sreg);
+                };
+                const ir3::Reg scratch0 = ir3::make_shared_reg(6u, 0u); // r54.x
+                const ir3::Reg scratch1 = ir3::make_shared_reg(6u, 1u); // r54.y
+                for (const PreambleHoistSpec& ph : preamble_hoisted) {
+                    const Inst& pins = fn.insts[ph.inst_idx];
+                    const bool is_fp = is_float_type(pins.type);
+                    bool need_ss = false;
+                    bool used_sc0 = false, used_sc1 = false;
+                    ir3::MultiSrc s0 = make_preamble_src(pins.operands[0], is_fp, &need_ss, scratch0, &used_sc0);
+                    ir3::MultiSrc s1 = make_preamble_src(pins.operands[1], is_fp, &need_ss, scratch1, &used_sc1);
+                    // Cat2 forbids two constant-file sources simultaneously; copy s1 to scratch1 if both const.
+                    if (s0.kind == ir3::MultiSrc::Kind::Const && s1.kind == ir3::MultiSrc::Kind::Const) {
+                        ir3::SyncFlags mv_sf{};
+                        if (!waited_ldc_sy) { mv_sf.sy = true; waited_ldc_sy = true; }
+                        const ir3::SrcMod saved_mod = s1.mod;
+                        out_shader->code.push_back(ir3::emit_mov_const(
+                            scratch1, is_fp ? ir3::DataType::F32 : ir3::DataType::U32,
+                            static_cast<uint16_t>(s1.imm), mv_sf));
+                        s1 = ir3::MultiSrc::from_gpr(scratch1, saved_mod);
+                        need_ss = true;
+                    }
+                    ir3::SyncFlags sf{};
+                    if (!waited_ldc_sy && (s0.kind == ir3::MultiSrc::Kind::Const ||
+                                           s1.kind == ir3::MultiSrc::Kind::Const)) {
+                        sf.sy = true;
+                        waited_ldc_sy = true;
+                    }
+                    if (need_ss) sf.ss = true;
+                    ir3::Cat2Op c2 = ir3::Cat2Op::AddF;
+                    switch (pins.op) {
+                        case Op::FAdd: c2 = ir3::Cat2Op::AddF; break;
+                        case Op::FSub:
+                            c2 = ir3::Cat2Op::AddF;
+                            s1.mod = (s1.mod == ir3::SrcMod::Neg) ? ir3::SrcMod::None : ir3::SrcMod::Neg;
+                            break;
+                        case Op::FMul: c2 = ir3::Cat2Op::MulF; break;
+                        case Op::IAdd: c2 = ir3::Cat2Op::AddU; break;
+                        case Op::ISub: c2 = ir3::Cat2Op::SubU; break;
+                        case Op::BitAnd: c2 = ir3::Cat2Op::AndB; break;
+                        case Op::BitOr: c2 = ir3::Cat2Op::OrB; break;
+                        case Op::BitXor: c2 = ir3::Cat2Op::XorB; break;
+                        case Op::Shl: c2 = ir3::Cat2Op::ShlB; break;
+                        case Op::Shr: c2 = ir3::Cat2Op::ShrB; break;
+                        default: break;
+                    }
+                    out_shader->code.push_back(ir3::emit_cat2(
+                        c2, ph.shared_reg, s0, s1, true, false, ir3::Cond::Lt, sf));
+                    written_shared_ids.insert(ph.shared_reg.encoded_id());
+                }
+            }
             out_shader->code.push_back(ir3::emit_shpe(ir3::SyncFlags{.sy = true, .ss = true}));
+            const int32_t shps_rel = static_cast<int32_t>(out_shader->code.size() - shps_idx);
+            out_shader->code[shps_idx] = ir3::emit_shps(shps_rel);
+            out_shader->code[shps_idx + 1u] = ir3::emit_getone(shps_rel - 1);
             jp_insn_indices.push_back(out_shader->code.size());
             mark_block_boundary();
             out_shader->has_early_preamble = true;
@@ -7681,7 +8926,7 @@ bool compile_ir3_impl(SnapFunction fn,
         }
 
         const Inst& ins = fn.insts[idx];
-        if (!ins.dead) {
+        if (!ins.dead && preamble_hoisted_regs.count(ins.id) == 0u) {
         auto need_ops = [&](size_t n) -> bool {
             if (ins.operands.size() < n) {
                 if (missing_err.empty()) {
@@ -10483,12 +11728,32 @@ bool compile_ir3_impl(SnapFunction fn,
                 bool base_ok = false;
                 const RegAlloc base = ensure_ptr_val(ins.operands[0], &base_ok);
                 if (!base_ok) break;
-                const uint8_t ld_dwords = (ins.type == ValueType::Ptr64) ? 2u : 1u;
+                const bool is_vec_ld = has_multi_def_lanes(ins);
+                uint8_t ld_dwords = (ins.type == ValueType::Ptr64) ? 2u : 1u;
+                if (is_vec_ld) {
+                    ld_dwords = (ins.vector_defs[3] != 0u) ? 4u
+                              : ((ins.vector_defs[2] != 0u) ? 3u : 2u);
+                }
                 const ir3::DataType ld_dt =
                     (ins.type == ValueType::Ptr64)
                         ? ir3::DataType::U32
                         : (ins.flag ? (is_half_type(ins.type) ? ir3::DataType::U8 : ir3::DataType::U8_32)
                                     : to_ir3_type(ins.type));
+                auto record_ldg_dst_writes = [&]() {
+                    if (is_vec_ld) {
+                        for (uint8_t c = 0u; c < ld_dwords; ++c) {
+                            const uint32_t lid = ins.vector_defs[c];
+                            if (lid != 0u && allocs.count(lid)) {
+                                record_alu_write(allocs.at(lid).reg, HazardKind::Sy);
+                            }
+                        }
+                    } else {
+                        record_alu_write(dst_p->reg, HazardKind::Sy);
+                        if (ins.type == ValueType::Ptr64) {
+                            record_alu_write(dst_p->hi_reg, HazardKind::Sy);
+                        }
+                    }
+                };
                 if (known_valid_ptrs.count(ins.operands[0]) != 0u) {
                     // Pointer is proven derived from a non-null Op::Param buffer slot (runtime
                     // always populates UBO #0 with valid GPUVA >= 0x100000000 or safe_zero_bo):
@@ -10496,10 +11761,7 @@ bool compile_ir3_impl(SnapFunction fn,
                     const ir3::SyncFlags sync = prepare_reads({base.reg, base.hi_reg}, 6u);
                     out_shader->code.push_back(ir3::emit_ldg_imm(
                         dst_p->reg, base.reg, ins.offset_bytes, ld_dt, ld_dwords, sync));
-                    record_alu_write(dst_p->reg, HazardKind::Sy);
-                    if (ins.type == ValueType::Ptr64) {
-                        record_alu_write(dst_p->hi_reg, HazardKind::Sy);
-                    }
+                    record_ldg_dst_writes();
                     ++out_shader->stats.mem_ops;
                     break;
                 }
@@ -10507,13 +11769,24 @@ bool compile_ir3_impl(SnapFunction fn,
                 // across ALL stages (VS, FS, and CS). On Adreno 750 (va_start >= 0x01_0000_0000),
                 // every valid GPU VA has ptr_hi != 0, so a single `cmps.u.eq p0.x, base.hi_reg, (0)`
                 // blocks both null and truncated 32-bit VAs.
-                out_shader->code.push_back(
-                    ir3::emit_mov_imm(dst_p->reg, to_ir3_type(ins.type), 0u));
-                record_alu_write(dst_p->reg);
-                if (ins.type == ValueType::Ptr64) {
+                if (is_vec_ld) {
+                    for (uint8_t c = 0u; c < ld_dwords; ++c) {
+                        const uint32_t lid = ins.vector_defs[c];
+                        if (lid != 0u && allocs.count(lid)) {
+                            const ir3::Reg lr = allocs.at(lid).reg;
+                            out_shader->code.push_back(ir3::emit_mov_imm(lr, to_ir3_type(ins.type), 0u));
+                            record_alu_write(lr);
+                        }
+                    }
+                } else {
                     out_shader->code.push_back(
-                        ir3::emit_mov_imm(dst_p->hi_reg, ir3::DataType::U32, 0u));
-                    record_alu_write(dst_p->hi_reg);
+                        ir3::emit_mov_imm(dst_p->reg, to_ir3_type(ins.type), 0u));
+                    record_alu_write(dst_p->reg);
+                    if (ins.type == ValueType::Ptr64) {
+                        out_shader->code.push_back(
+                            ir3::emit_mov_imm(dst_p->hi_reg, ir3::DataType::U32, 0u));
+                        record_alu_write(dst_p->hi_reg);
+                    }
                 }
                 const ir3::Reg p0x = ir3::make_p0_reg(0u);
                 const ir3::SyncFlags sync_hi = prepare_reads({base.hi_reg}, 3u);
@@ -10529,10 +11802,7 @@ bool compile_ir3_impl(SnapFunction fn,
                 const ir3::SyncFlags sync = prepare_reads({base.reg, base.hi_reg}, 6u);
                 out_shader->code.push_back(ir3::emit_ldg_imm(
                     dst_p->reg, base.reg, ins.offset_bytes, ld_dt, ld_dwords, sync));
-                record_alu_write(dst_p->reg, HazardKind::Sy);
-                if (ins.type == ValueType::Ptr64) {
-                    record_alu_write(dst_p->hi_reg, HazardKind::Sy);
-                }
+                record_ldg_dst_writes();
                 const int32_t rel = static_cast<int32_t>(out_shader->code.size() - br_idx);
                 out_shader->code[br_idx] = ir3::emit_br(0u, rel, false);
                 jp_insn_indices.push_back(out_shader->code.size());
@@ -10548,6 +11818,86 @@ bool compile_ir3_impl(SnapFunction fn,
                     break;
                 }
                 out_shader->has_global_store = true;
+                // Vectorized stg.2 / stg.4 coalesced global store!
+                if (ins.operands.size() == 3u || ins.operands.size() == 5u) {
+                    const uint8_t st_elems = static_cast<uint8_t>(ins.operands.size() - 1u);
+                    const ValueType val_ty =
+                        val_types.count(ins.operands[1]) ? val_types.at(ins.operands[1]) : ins.type;
+                    const bool is_h = is_half_type(val_ty);
+                    const ir3::DataType st_ty = is_h ? ir3::DataType::U16 : ir3::DataType::U32;
+                    std::vector<ir3::Reg> vregs;
+                    vregs.reserve(st_elems);
+                    for (uint8_t c = 0u; c < st_elems; ++c) {
+                        vregs.push_back(ensure_gpr(ins.operands[1u + c], val_ty));
+                    }
+                    bool base_ok = false;
+                    const RegAlloc base = ensure_ptr_val(ins.operands[0], &base_ok);
+                    if (!base_ok) break;
+                    bool contiguous = (vregs[0].is_half() == is_h && vregs[0].num < 48u);
+                    for (uint8_t c = 1u; c < st_elems && contiguous; ++c) {
+                        if (vregs[c].is_half() != is_h || vregs[c].num >= 48u ||
+                            vregs[c].encoded_id() != static_cast<uint8_t>(vregs[0].encoded_id() + c)) {
+                            contiguous = false;
+                        }
+                    }
+                    ir3::Reg src_base = vregs[0];
+                    std::vector<ir3::Reg> read_regs = {base.reg, base.hi_reg};
+                    if (!contiguous) {
+                        if (!is_h && st_elems == 2u) {
+                            const auto [p0, p1] = alloc_temp_vec2();
+                            const ir3::Reg dsts[2] = {p0, p1};
+                            for (uint8_t c = 0u; c < 2u; ++c) {
+                                const ir3::SyncFlags sm = prepare_reads({vregs[c]}, 3u);
+                                out_shader->code.push_back(
+                                    ir3::emit_mov_gpr(dsts[c], st_ty, vregs[c], st_ty, sm));
+                                record_alu_write(dsts[c]);
+                                read_regs.push_back(dsts[c]);
+                            }
+                            src_base = p0;
+                        } else {
+                            const ir3::Reg v4 = alloc_temp_vec4(is_h);
+                            for (uint8_t c = 0u; c < st_elems; ++c) {
+                                const ir3::Reg dr = is_h ? ir3::make_half_reg(v4.num, c)
+                                                         : ir3::make_full_reg(v4.num, c);
+                                const ir3::SyncFlags sm = prepare_reads({vregs[c]}, 3u);
+                                out_shader->code.push_back(
+                                    ir3::emit_mov_gpr(dr, st_ty, vregs[c], st_ty, sm));
+                                record_alu_write(dr);
+                                read_regs.push_back(dr);
+                            }
+                            src_base = v4;
+                        }
+                    } else {
+                        for (ir3::Reg r : vregs) read_regs.push_back(r);
+                    }
+                    if (known_valid_ptrs.count(ins.operands[0]) != 0u) {
+                        const ir3::SyncFlags sync = prepare_reads(read_regs, 6u);
+                        out_shader->code.push_back(ir3::emit_stg_imm(
+                            base.reg, ins.offset_bytes, src_base, st_ty, st_elems, sync));
+                    } else {
+                        const ir3::Reg p0x = ir3::make_p0_reg(0u);
+                        const ir3::SyncFlags sync_hi = prepare_reads({base.hi_reg}, 3u);
+                        out_shader->code.push_back(ir3::emit_cat2(
+                            ir3::Cat2Op::CmpsU, p0x, ir3::MultiSrc::from_gpr(base.hi_reg),
+                            ir3::MultiSrc::from_imm11(0), true, false, ir3::Cond::Eq, sync_hi));
+                        record_alu_write(p0x);
+                        (void)prepare_reads({p0x}, 6u);
+                        const size_t br_idx = out_shader->code.size();
+                        out_shader->code.push_back(ir3::emit_br(0u, 0, false));
+                        ++cycle;
+                        mark_block_boundary();
+                        const ir3::SyncFlags sync = prepare_reads(read_regs, 6u);
+                        out_shader->code.push_back(ir3::emit_stg_imm(
+                            base.reg, ins.offset_bytes, src_base, st_ty, st_elems, sync));
+                        const int32_t rel = static_cast<int32_t>(out_shader->code.size() - br_idx);
+                        out_shader->code[br_idx] = ir3::emit_br(0u, rel, false);
+                        jp_insn_indices.push_back(out_shader->code.size());
+                        mark_block_boundary();
+                    }
+                    pending_stg_sync = true;
+                    ++out_shader->stats.mem_ops;
+                    break;
+                }
                 const ValueType val_ty =
                     val_types.count(ins.operands[1]) ? val_types.at(ins.operands[1]) : ins.type;
                 if (val_ty == ValueType::Ptr64) {
@@ -16454,8 +17804,11 @@ bool Ir3Codegen::compile(SnapFunction fn,
     }
 
     // Run target-independent SnapIR optimization passes ONCE before any register-pressure retry.
+    fold_const_branches_pass(fn);
+    unroll_const_loops_pass(fn);
     fold_ptr_add_imm_pass(fn);
     opt_snapir_pass(fn);
+    licm_pass(fn);
     fuse_fma_pass(fn);
     dce_pass(fn);
 
@@ -16518,6 +17871,18 @@ bool Ir3Codegen::compile(SnapFunction fn,
     }
     if (out_error) *out_error = err;
     return false;
+}
+
+void Ir3Codegen::unroll_loops_for_test(SnapFunction& fn) {
+    unroll_const_loops_pass(fn);
+}
+
+void Ir3Codegen::fold_const_branches_for_test(SnapFunction& fn) {
+    fold_const_branches_pass(fn);
+}
+
+void Ir3Codegen::licm_for_test(SnapFunction& fn) {
+    licm_pass(fn);
 }
 
 void Ir3Codegen::schedule_basic_blocks_for_test(std::vector<ir3::Insn>& code) {

@@ -163,6 +163,36 @@ void mark_sysmem_fallback(const RenderPassConfig& cfg, uint32_t usable_gmem, Gme
 
 } // namespace
 
+LinearStoreGeometry linear_store_geometry(uint32_t width, uint32_t pitch_bytes, uint32_t cpp) noexcept {
+    LinearStoreGeometry g{};
+    const uint32_t c = std::max(1u, cpp);
+    const uint64_t blk = std::max<uint64_t>(64u, 16ull * c);
+    const uint64_t need = static_cast<uint64_t>(align_up_u32(width, 16u)) * c;
+    const uint64_t hp = ((need + blk - 1u) / blk) * blk;
+    g.horiz_pitch = hp > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(hp);
+    g.horiz_unpadded = hp > pitch_bytes;
+    // Store granule in pixels: a 16-pixel block, but never less than 64 bytes.
+    const uint32_t unit = std::max(16u, 64u / c);
+    g.edge_x0 = g.horiz_unpadded ? (width / unit) * unit : width;
+    return g;
+}
+
+BinStoreRoute route_bin_store(bool full_height_shadow,
+                              bool bottom_row_shadow,
+                              bool edge_mode,
+                              bool is_bottom_row,
+                              uint32_t bin_x0,
+                              uint32_t bin_w,
+                              uint32_t edge_x0) noexcept {
+    if (full_height_shadow) return BinStoreRoute::ShadowOnly;
+    if (bottom_row_shadow && is_bottom_row) return BinStoreRoute::ShadowOnly;
+    if (edge_mode && static_cast<uint64_t>(bin_x0) + bin_w > edge_x0) {
+        // A bin starting at/after edge_x0 has nothing to store directly.
+        return bin_x0 >= edge_x0 ? BinStoreRoute::ShadowOnly : BinStoreRoute::DirectClippedPlusEdge;
+    }
+    return BinStoreRoute::Direct;
+}
+
 GmemPlan GmemPlanner::plan(const RenderPassConfig& cfg, uint32_t total_gmem_bytes) noexcept {
     GmemPlan result{};
     if (cfg.target_width == 0 || cfg.target_height == 0) {
@@ -262,6 +292,16 @@ GmemPlan GmemPlanner::plan(const RenderPassConfig& cfg, uint32_t total_gmem_byte
 bool GmemPlanner::should_use_gmem(const GmemPlan& plan, const FlexRenderHint& hint) noexcept {
     if (!plan.valid || !plan.uses_gmem) return false;
 
+    // Semantically required Metal TBDR features MUST run in on-chip GMEM even if
+    // SNAPMETAL_FORCE_SYSMEM is set (memoryless has no DRAM backing, tile shaders &
+    // explicit imageblocks require on-chip tile execution, MSAA requires GMEM resolve).
+    const bool strictly_required =
+        hint.has_memoryless || hint.has_tile_shader || hint.has_explicit_imageblock ||
+        hint.has_msaa;
+    if (strictly_required) {
+        return true;
+    }
+
     bool force_sysmem_on = false;
     if (hint.force_sysmem_override >= 0) {
         force_sysmem_on = (hint.force_sysmem_override != 0);
@@ -271,14 +311,6 @@ bool GmemPlanner::should_use_gmem(const GmemPlan& plan, const FlexRenderHint& hi
     }
     if (force_sysmem_on) {
         return false;
-    }
-
-    // Semantically required Metal TBDR features MUST run in on-chip GMEM.
-    const bool strictly_required =
-        hint.has_memoryless || hint.has_tile_shader || hint.has_explicit_imageblock ||
-        hint.has_msaa;
-    if (strictly_required) {
-        return true;
     }
 
     // Fragment RW-texture UAV stores (`stib.b`, e.g. QuartzCore `inplace_copy_lph` with ROG)
@@ -317,9 +349,11 @@ bool GmemPlanner::should_use_gmem(const GmemPlan& plan, const FlexRenderHint& hi
         return true;
     }
 
-    // Avoid expensive full-screen linear shadow BO alloc (13-26 MB) + 6-bin resolve + full-screen
-    // 3D copyback on odd-width linear RTs (e.g. 1203x2673 / 1202x2672) when GMEM is not required
-    // and draw count is modest (<= 32).
+    // `any_horiz_unpadded_linear` is only set when a linear destination's pitch is too tight for
+    // the 16-pixel block store (see `linear_store_geometry`) AND the cheap right-edge path is
+    // unavailable, i.e. the pass would need the full-screen shadow BO + full-screen 3D copyback.
+    // Odd widths with a padded pitch (e.g. 1202x2672 / 1203x2673 BGRA8, pitch 4864) are NOT
+    // flagged: their extra block pixels land in row padding, so they resolve directly.
     if (hint.any_horiz_unpadded_linear && hint.draw_count <= 32u) {
         return false;
     }
@@ -337,23 +371,25 @@ bool GmemPlanner::should_use_gmem(const GmemPlan& plan, const FlexRenderHint& hi
     if (hint.draw_count == 0u) return false;
     if (hint.any_load) {
         if (hint.target_bytes >= (4ull * 1024ull * 1024ull) &&
-            hint.draw_count >= 8u && bins <= 8u) {
+            hint.draw_count >= 8u && bins <= 16u) {
             return true;
         }
-        return (bins <= 4u && hint.draw_count >= 24u);
+        return (bins <= 8u && hint.draw_count >= 24u);
     }
     if (hint.target_bytes > 0u && hint.target_bytes <= (2560ull * 1024ull) &&
-        !hint.has_depth_or_stencil && hint.draw_count < 16u) {
+        !hint.has_depth_or_stencil && hint.active_color_count < 2u && hint.draw_count < 16u) {
         return false;
     }
-    if (hint.has_depth_or_stencil && hint.draw_count >= 6u && bins <= 12u) return true;
-    if (hint.any_dontcare_store && hint.draw_count >= 4u && bins <= 12u) return true;
-    if (hint.active_color_count >= 2u && hint.draw_count >= 6u && bins <= 8u) return true;
+    // With VSC + LRZ + Concurrent Resolve, multi-MRT and depth passes up to 24-32 bins
+    // stay fast on-chip in GMEM instead of thrashing Sysmem DRAM!
+    if (hint.has_depth_or_stencil && hint.draw_count >= 6u && bins <= 32u) return true;
+    if (hint.any_dontcare_store && hint.draw_count >= 4u && bins <= 24u) return true;
+    if (hint.active_color_count >= 2u && hint.draw_count >= 6u && bins <= 24u) return true;
     if (hint.target_bytes >= (4ull * 1024ull * 1024ull) &&
-        hint.draw_count >= 6u && bins <= 12u) {
+        hint.draw_count >= 6u && bins <= 24u) {
         return true;
     }
-    if (hint.draw_count >= 16u && bins <= 8u) return true;
+    if (hint.draw_count >= 16u && bins <= 16u) return true;
     return false;
 }
 

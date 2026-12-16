@@ -1373,7 +1373,7 @@ public:
 
     [[nodiscard]] BinaryArchiveStore& binary_archive() noexcept { return archive_; }
     [[nodiscard]] const BinaryArchiveStore& binary_archive() const noexcept { return archive_; }
-    [[nodiscard]] const std::shared_ptr<const std::vector<uint8_t>>& backing_blob() const noexcept {
+    [[nodiscard]] const std::shared_ptr<const compiler::ByteBlob>& backing_blob() const noexcept {
         return backing_blob_;
     }
     [[nodiscard]] const uint8_t* entry_bitcode_data(const compiler::MetallibEntry& e) const noexcept {
@@ -1400,7 +1400,7 @@ private:
     std::string install_name_;
     std::string label_;
     std::unordered_map<std::string, compiler::MetallibEntry> exports_;
-    std::shared_ptr<const std::vector<uint8_t>> backing_blob_;
+    std::shared_ptr<const compiler::ByteBlob> backing_blob_;
     BinaryArchiveStore archive_;
 };
 

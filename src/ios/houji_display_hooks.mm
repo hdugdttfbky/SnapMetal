@@ -82,6 +82,7 @@ std::atomic<bool> gRefreshedEarlyScenes{false};
 std::atomic<bool> gScheduledApertureRefresh{false};
 std::atomic<bool> gHookedUIScreen{false};
 std::atomic<bool> gHookedExclusionArea{false};
+std::atomic<bool> gHookedClassicMode{false};
 std::atomic<bool> gPatchedSbCornerStatic{false};
 
 using FnId0 = id (*)(id, SEL);
@@ -101,6 +102,22 @@ FnVoidId gOrigSetCornerRadiusConfiguration = nullptr;
 FnDouble0 gOrigUIScreenCornerRadius = nullptr;
 FnDouble0 gOrigUIScreenCornerRadiusIgnoringZoom = nullptr;
 FnId0 gOrigUIScreenExclusionArea = nullptr;
+
+BOOL swizzled_isClassic(id, SEL) {
+    return NO;
+}
+
+long long swizzled_classicModeNone(id, SEL) {
+    return 0;
+}
+
+long long swizzled_classicModeForExt(id, SEL, id) {
+    return 0;
+}
+
+BOOL swizzled_classicAppFullScreen(id, SEL) {
+    return YES;
+}
 
 double clampDouble(double v, double lo, double hi) {
     if (std::isnan(v) || std::isinf(v)) return lo;
@@ -559,29 +576,7 @@ void patchCachedSpringBoardCornerRadiusIfAlreadyInitialized() {
     }
 }
 
-void installSpringBoardHooks() {
-    if (!gHookedDefaultContext.load(std::memory_order_acquire)) {
-        if (Class cls = objc_getClass("UISDeviceContext")) {
-            if (Method m = class_getClassMethod(cls, sel_registerName("sb_defaultContext"))) {
-                if (!gHookedDefaultContext.exchange(true, std::memory_order_acq_rel)) {
-                    gOrigSbDefaultContext = reinterpret_cast<FnId0>(
-                        method_setImplementation(m, reinterpret_cast<IMP>(swizzled_sb_defaultContext)));
-                }
-            }
-        }
-    }
-
-    if (!gHookedAppSupportContext.load(std::memory_order_acquire)) {
-        if (Class cls = objc_getClass("SBApplicationSupportServiceRequestContext")) {
-            if (Method m = class_getInstanceMethod(cls, sel_registerName("_main_deviceContext"))) {
-                if (!gHookedAppSupportContext.exchange(true, std::memory_order_acq_rel)) {
-                    gOrigMainDeviceContext = reinterpret_cast<FnId0>(
-                        method_setImplementation(m, reinterpret_cast<IMP>(swizzled_main_deviceContext)));
-                }
-            }
-        }
-    }
-
+void installSystemApertureAndShapeHooks() {
     if (!gHookedApertureMetrics.load(std::memory_order_acquire)) {
         if (Class cls = objc_getClass("SBUISystemApertureLayoutMetrics")) {
             Method mSize = class_getInstanceMethod(cls, sel_registerName("sensorRegionSize"));
@@ -620,6 +615,32 @@ void installSpringBoardHooks() {
             }
         }
     }
+}
+
+void installSpringBoardHooks() {
+    if (!gHookedDefaultContext.load(std::memory_order_acquire)) {
+        if (Class cls = objc_getClass("UISDeviceContext")) {
+            if (Method m = class_getClassMethod(cls, sel_registerName("sb_defaultContext"))) {
+                if (!gHookedDefaultContext.exchange(true, std::memory_order_acq_rel)) {
+                    gOrigSbDefaultContext = reinterpret_cast<FnId0>(
+                        method_setImplementation(m, reinterpret_cast<IMP>(swizzled_sb_defaultContext)));
+                }
+            }
+        }
+    }
+
+    if (!gHookedAppSupportContext.load(std::memory_order_acquire)) {
+        if (Class cls = objc_getClass("SBApplicationSupportServiceRequestContext")) {
+            if (Method m = class_getInstanceMethod(cls, sel_registerName("_main_deviceContext"))) {
+                if (!gHookedAppSupportContext.exchange(true, std::memory_order_acq_rel)) {
+                    gOrigMainDeviceContext = reinterpret_cast<FnId0>(
+                        method_setImplementation(m, reinterpret_cast<IMP>(swizzled_main_deviceContext)));
+                }
+            }
+        }
+    }
+
+    installSystemApertureAndShapeHooks();
 
     if (!gHookedCornerMetrics.load(std::memory_order_acquire)) {
         if (Class cls = objc_getClass("BSCornerRadiusConfiguration")) {
@@ -638,6 +659,29 @@ void installSpringBoardHooks() {
                 if (!gHookedSceneSettingsUpdater.exchange(true, std::memory_order_acq_rel)) {
                     gOrigSetCornerRadiusConfiguration = reinterpret_cast<FnVoidId>(
                         method_setImplementation(m, reinterpret_cast<IMP>(swizzled_setCornerRadiusConfiguration)));
+                }
+            }
+        }
+    }
+
+    if (!gHookedClassicMode.load(std::memory_order_acquire)) {
+        if (Class sbAppCls = objc_getClass("SBApplication")) {
+            if (!gHookedClassicMode.exchange(true, std::memory_order_acq_rel)) {
+                if (Method m = class_getInstanceMethod(sbAppCls, sel_registerName("isClassic"))) {
+                    method_setImplementation(m, reinterpret_cast<IMP>(swizzled_isClassic));
+                }
+                if (Method m = class_getInstanceMethod(sbAppCls, sel_registerName("_classicMode"))) {
+                    method_setImplementation(m, reinterpret_cast<IMP>(swizzled_classicModeNone));
+                }
+                if (Method m = class_getInstanceMethod(sbAppCls, sel_registerName("classicMode"))) {
+                    method_setImplementation(m, reinterpret_cast<IMP>(swizzled_classicModeNone));
+                }
+                if (Method m = class_getInstanceMethod(
+                        sbAppCls, sel_registerName("_classicModeForHostingExtensionContainedInApplication:"))) {
+                    method_setImplementation(m, reinterpret_cast<IMP>(swizzled_classicModeForExt));
+                }
+                if (Method m = class_getInstanceMethod(sbAppCls, sel_registerName("classicAppFullScreen"))) {
+                    method_setImplementation(m, reinterpret_cast<IMP>(swizzled_classicAppFullScreen));
                 }
             }
         }
@@ -683,6 +727,13 @@ bool isSpringBoardProcess() {
     return prog && std::strcmp(prog, "SpringBoard") == 0;
 }
 
+#if defined(HOUJI_DISPLAY_DYLIB)
+bool isInCallServiceProcess() {
+    const char *prog = getprogname();
+    return prog && std::strcmp(prog, "InCallService") == 0;
+}
+#endif
+
 } // namespace
 
 #if defined(HOUJI_DISPLAY_DYLIB)
@@ -706,16 +757,19 @@ extern "C" __attribute__((visibility("default"))) void houji_install_display_hoo
             if (!sLogged.exchange(true, std::memory_order_acq_rel)) {
                 os_log(OS_LOG_DEFAULT,
                        "H27-DISPLAY-HOOK: SpringBoard active R=%.3fpt island=%.2fx%.3fpt@y=%.2fpt "
-                       "(ctx=%d app=%d apt=%d shp=%d cr=%d su=%d scr=%d ex=%d)",
+                       "(ctx=%d app=%d apt=%d shp=%d cr=%d su=%d scr=%d ex=%d cls=%d)",
                        gCornerRadiusPt, gIslandWidthPt, gIslandHeightPt, gIslandTopInsetPt,
                        (int)gHookedDefaultContext.load(), (int)gHookedAppSupportContext.load(),
                        (int)gHookedApertureMetrics.load(), (int)gHookedDisplayShape.load(),
                        (int)gHookedCornerMetrics.load(), (int)gHookedSceneSettingsUpdater.load(),
-                       (int)gHookedUIScreen.load(), (int)gHookedExclusionArea.load());
+                       (int)gHookedUIScreen.load(), (int)gHookedExclusionArea.load(),
+                       (int)gHookedClassicMode.load());
             }
         } else {
-            // Lightweight R-corner & cutout guard for UIKit apps (no-op on backboardd / non-UIKit daemons).
+            // Lightweight R-corner & cutout guard for UIKit apps, plus System Aperture geometry
+            // for UIKit/SpringBoardUIServices clients such as InCallService.
             installUIScreenCornerGuard();
+            installSystemApertureAndShapeHooks();
         }
     }
 }
@@ -723,23 +777,33 @@ extern "C" __attribute__((visibility("default"))) void houji_install_display_hoo
 #if defined(HOUJI_DISPLAY_DYLIB)
 namespace {
 void onDyldImageAdded(const struct mach_header *, intptr_t) {
-    if (!isSpringBoardProcess()) return;
-    if (gHookedDefaultContext.load(std::memory_order_acquire) &&
-        gHookedAppSupportContext.load(std::memory_order_acquire) &&
-        gHookedApertureMetrics.load(std::memory_order_acquire) &&
-        gHookedDisplayShape.load(std::memory_order_acquire) &&
-        gHookedCornerMetrics.load(std::memory_order_acquire) &&
-        gHookedSceneSettingsUpdater.load(std::memory_order_acquire) &&
-        gHookedUIScreen.load(std::memory_order_acquire)) {
-        return;
+    if (isSpringBoardProcess()) {
+        if (gHookedDefaultContext.load(std::memory_order_acquire) &&
+            gHookedAppSupportContext.load(std::memory_order_acquire) &&
+            gHookedApertureMetrics.load(std::memory_order_acquire) &&
+            gHookedDisplayShape.load(std::memory_order_acquire) &&
+            gHookedCornerMetrics.load(std::memory_order_acquire) &&
+            gHookedSceneSettingsUpdater.load(std::memory_order_acquire) &&
+            gHookedClassicMode.load(std::memory_order_acquire) &&
+            gHookedUIScreen.load(std::memory_order_acquire)) {
+            return;
+        }
+        houji_install_display_hooks();
+    } else if (isInCallServiceProcess()) {
+        if (gHookedApertureMetrics.load(std::memory_order_acquire) &&
+            gHookedDisplayShape.load(std::memory_order_acquire) &&
+            gHookedUIScreen.load(std::memory_order_acquire) &&
+            gHookedExclusionArea.load(std::memory_order_acquire)) {
+            return;
+        }
+        houji_install_display_hooks();
     }
-    houji_install_display_hooks();
 }
 
 __attribute__((constructor)) void houji_display_dylib_ctor(void) {
     houji_display_dylib_active = 1;
     houji_install_display_hooks();
-    if (isSpringBoardProcess()) {
+    if (isSpringBoardProcess() || isInCallServiceProcess()) {
         _dyld_register_func_for_add_image(onDyldImageAdded);
     }
 }

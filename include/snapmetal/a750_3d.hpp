@@ -332,6 +332,17 @@ struct ColorAttachmentTarget {
     /// Optional vertical destination offset subtracted during `emit_gmem_tile_pass_resolve`
     /// so bottom-strip linear shadow bounces resolve rows `[y0..y1]` into `[0..strip_h-1]`.
     uint32_t resolve_y_offset = 0;
+    /// Right-edge protection for linear destinations whose pitch cannot hold the 16-pixel block
+    /// store (`gmem::linear_store_geometry().horiz_unpadded`). When non-zero, the bounced store
+    /// (MSAA resolve if `edge_on_resolve`, otherwise the plain store) is clipped to columns
+    /// `< resolve_x_limit` (a multiple of 16 px / 64 B, so the block store ends exactly there),
+    /// and, if `edge_shadow_va != 0`, the same bin is additionally stored UNCLIPPED into a linear
+    /// shadow with a padded pitch. The caller copies columns `[resolve_x_limit, width)` back.
+    uint32_t resolve_x_limit = 0;
+    uint64_t edge_shadow_va = 0;
+    uint32_t edge_shadow_pitch_bytes = 0;
+    uint32_t edge_shadow_array_pitch_bytes = 0;
+    bool edge_on_resolve = false;
 };
 
 struct DepthAttachmentTarget {
@@ -367,6 +378,27 @@ struct StencilAttachmentTarget {
     TileMode resolve_tile_mode = TileMode::Tile3;
 };
 
+/// Hardware LRZ (Low-Resolution Z) buffer geometry for Adreno A750 (`a7xx_gen3`).
+struct LrzBufferLayout {
+    bool valid = false;
+    uint32_t width_blocks = 0;   ///< LRZ blocks in X (8px/block for 1x MSAA)
+    uint32_t height_blocks = 0;  ///< LRZ blocks in Y (8px/block for 1x MSAA)
+    uint32_t pitch_bytes = 0;    ///< 64-byte aligned pitch (`width_blocks * 2`)
+    uint64_t buffer_bytes = 0;   ///< 4 KiB-aligned LRZ buffer size
+    uint64_t fast_clear_bytes = 1024u; ///< 1 KiB LRZ fast-clear RAM
+};
+
+/// Active per-pass hardware LRZ state passed into VSC binning & GMEM render encoders.
+struct LrzBufferDesc {
+    bool enabled = false;
+    bool direction_greater = false; ///< false = LESS/LEQUAL, true = GREATER/GEQUAL
+    bool enable_write_in_binning = true;
+    uint64_t buffer_gpu_va = 0;     ///< 256-byte aligned LRZ depth buffer GPU VA
+    uint32_t pitch_bytes = 0;       ///< 64-byte aligned LRZ pitch (programmed as pitch >> 5)
+    uint32_t height_blocks = 0;
+    uint64_t fast_clear_gpu_va = 0; ///< 64-byte aligned 1 KiB LRZ fast-clear buffer GPU VA
+};
+
 struct RenderPassTargetDesc {
     uint32_t width = 0;
     uint32_t height = 0;
@@ -377,6 +409,9 @@ struct RenderPassTargetDesc {
     bool uses_rog = false;       ///< Enables `GRAS_SC_CNTL.SINGLE_PRIM_MODE = FLUSH_PER_OVERLAP_AND_OVERWRITE (1)`
     uint8_t msaa_samples = 1;    ///< 1, 2, or 4
     uint32_t render_target_array_length = 1; ///< Layered rendering slice count (`GRAS_CL_ARRAY_SIZE`)
+    bool concurrent_resolve = false; ///< Enables A750 `RB_CCU_CNTL.CONCURRENT_RESOLVE` + `CcuEndResolveGroup`
+    bool concurrent_binning = false; ///< Enables A750 BV/BR concurrent binning (`CpThread::Bv` / `CpThread::Br`)
+    LrzBufferDesc lrz{};             ///< Hardware LRZ buffer & direction state for GMEM passes
 };
 
 /// Adreno A750 UBWC 4.0 flag-buffer + macro-tiled data layout (for SnapMetal-owned Private TILE6_3 textures).
@@ -453,6 +488,7 @@ struct GraphicsPipelineDesc {
     uint32_t multiview_mask = 0;  ///< Optional 16-bit multiview mask (`VPC/PC_STEREO_RENDERING_VIEWMASK`).
     bool uses_view_id = false;    ///< Injects `VFD_CNTL_1.REGID4VIEWID` (and `VFD_CNTL_4.REGID_DSVIEWID`).
     uint8_t view_id_reg_id = kUnusedRegId;
+    bool sysmem_pass = false;     ///< True when encoding for Sysmem Direct Render (`fb_fetch` uses `SINGLE_PRIM_MODE=1`).
 };
 
 /// Returns true for 2-byte dual-channel `RG8*` formats, which use Adreno A750 UBWC 4.0
@@ -462,6 +498,11 @@ struct GraphicsPipelineDesc {
     return fmt == gmem::PixelFormat::RG8Unorm || fmt == gmem::PixelFormat::RG8Snorm ||
            fmt == gmem::PixelFormat::RG8Uint || fmt == gmem::PixelFormat::RG8Sint;
 }
+
+/// Computes Adreno A750 hardware LRZ (8x8 block, 16-bit depth) buffer layout.
+[[nodiscard]] LrzBufferLayout compute_lrz_layout(uint32_t width,
+                                                 uint32_t height,
+                                                 uint8_t samples = 1u) noexcept;
 
 /// Computes Adreno A750 UBWC 4.0 flag-buffer + macro-tiled data layout (Private TILE6_3 textures).
 [[nodiscard]] UbwcLayout compute_ubwc_layout(uint32_t width,
@@ -532,7 +573,9 @@ public:
 
     /// Ends the hardware VSC visibility binning pass (`VSC_BINNING_END` + `CacheClean` + WFI +
     /// optional `VSC_CHANNEL_VISIBILITY` capture to scratch mem, then restores render mode state).
-    static bool emit_end_vsc_binning(Pm4Stream& s, uint64_t vis_scratch_iova = 0) noexcept;
+    static bool emit_end_vsc_binning(Pm4Stream& s,
+                                     uint64_t vis_scratch_iova = 0,
+                                     bool concurrent_binning = false) noexcept;
 
     /// Emits `CP_REG_TEST` (scratch mem) + `CP_COND_REG_EXEC` (`PRED_TEST`) to skip an empty bin body.
     static bool emit_vsc_skip_empty_bin_begin(Pm4Stream& s,
@@ -577,7 +620,16 @@ public:
     static bool emit_gmem_tile_to_gfx_barrier(Pm4Stream& s) noexcept;
 
     /// Ends a GMEM Tiled Render pass (`RM6_BIN_RENDER_END` + CacheFlush7 + WFI).
-    static bool emit_end_render_pass_gmem(Pm4Stream& s, bool has_depth_stencil = true) noexcept;
+    static bool emit_end_render_pass_gmem(Pm4Stream& s,
+                                          bool has_depth_stencil = true,
+                                          bool concurrent_resolve = false,
+                                          bool concurrent_binning = false) noexcept;
+
+    /// Clears a hardware LRZ 16-bit depth buffer to `clear_depth` via A2D solid fill.
+    static bool emit_a2d_clear_lrz(Pm4Stream& s,
+                                   const LrzBufferDesc& lrz,
+                                   float clear_depth,
+                                   bool ccu_is_dirty = false) noexcept;
 
     /// Binds Fragment/Graphics UAV/IBO descriptors (`SP_GFX_UAV_BASE`, `SP_GFX_USIZE`, `SB6_UAV=0xe`).
     static bool emit_bind_gfx_uavs(Pm4Stream& s,

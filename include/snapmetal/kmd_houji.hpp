@@ -243,6 +243,10 @@ public:
                             uint32_t* out_token) = 0;
     virtual bool bo_cpu_unmap(uint64_t handle, uint32_t token, void* ptr) = 0;
     [[nodiscard]] virtual bool bo_cpu_map_is_cacheable() const noexcept { return false; }
+    /// True iff this thread's last successful bo_cpu_map() is known to be Normal memory: the Copyback view
+    /// of a single physical range. A multi-range view of KMD pool pages (outside XNU-managed DRAM) faults
+    /// page by page as VM_WIMG_IO, i.e. Device memory, whatever cache mode was asked for.
+    [[nodiscard]] virtual bool last_bo_cpu_map_normal() const noexcept { return true; }
     virtual bool bo_free(uint64_t handle) = 0;
     virtual bool submit(const AbiSubmit& req, AbiSubmitReply* out) = 0;
     virtual bool wait_fence(const AbiWaitFence& req) = 0;

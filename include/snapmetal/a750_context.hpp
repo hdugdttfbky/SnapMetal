@@ -129,6 +129,10 @@ struct A2dSolidFillDesc {
     ColorSwap swap = ColorSwap::Wzyx;
     TileMode tile_mode = TileMode::Linear;
     bool ccu_is_dirty = true;
+    bool ubwc = false;
+    uint64_t flag_iova = 0;
+    uint32_t flag_pitch_bytes = 0;
+    uint32_t flag_array_pitch_bytes = 0;
 };
 
 /// Adreno 750 hardware context and M1 PM4 command stream builder.

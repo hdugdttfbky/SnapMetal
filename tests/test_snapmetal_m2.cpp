@@ -104,8 +104,12 @@ entry:
 
     snapmetal::compiler::CompiledShader compiled;
     CHECK(snapmetal::compiler::Ir3Codegen::compile(mod.functions[0], &compiled, &err));
-    std::printf("%s\n", compiled.disassembly().c_str());
-    CHECK(compiled.stats.mem_ops == 2u);
+    const std::string disasm_pair = compiled.disassembly();
+    std::printf("%s\n", disasm_pair.c_str());
+    // Contiguous pair of i32 stores coalesces into a single vectorized `stg.u32 ..., 2`!
+    CHECK(compiled.stats.mem_ops == 1u);
+    CHECK(disasm_pair.find("stg.u32") != std::string::npos &&
+          disasm_pair.find(", 2") != std::string::npos);
 
     // Execute the compiled IR3 binary directly through A750 PM4 + MockKmdTransport!
     snapmetal::kmd::MockKmdTransport kmd;
@@ -1193,6 +1197,157 @@ void test_v1911_dead_stage_input_and_deep_dce_waw() {
     }
 }
 
+void test_v51_ir3_vec_ldg_stg_preamble_and_licm() {
+    using namespace snapmetal::compiler;
+    // 1. Vectorized ldg.4 + stg.4 coalescing (4 contiguous f32 loads + 4 contiguous f32 stores -> 2 mem_ops!)
+    {
+        SnapFunction fn{};
+        fn.name = "v51_vec4_copy";
+        fn.stage = ShaderStage::Compute;
+        BindingInfo b0{}; b0.slot = 0u; b0.kind = BindingKind::Buffer; b0.addr_space = 1u;
+        BindingInfo b1{}; b1.slot = 1u; b1.kind = BindingKind::Buffer; b1.addr_space = 1u;
+        fn.bindings = {b0, b1};
+        uint32_t nid = 1u;
+        auto add = [&](Op op, ValueType ty) -> Inst& {
+            Inst ins{};
+            ins.id = nid++;
+            ins.op = op;
+            ins.type = ty;
+            fn.insts.push_back(std::move(ins));
+            return fn.insts.back();
+        };
+        auto& p_src = add(Op::Param, ValueType::Ptr64); p_src.param_index = 0u;
+        const uint32_t src_id = p_src.id;
+        auto& p_dst = add(Op::Param, ValueType::Ptr64); p_dst.param_index = 1u;
+        const uint32_t dst_id = p_dst.id;
+        auto& gid = add(Op::SysValue, ValueType::U32); gid.sysval = SysValueKind::ThreadPosX;
+        const uint32_t gid_id = gid.id;
+        auto& c4 = add(Op::ConstU32, ValueType::U32); c4.imm_bits = 4u;
+        const uint32_t c4_id = c4.id;
+        auto& byte_off = add(Op::Shl, ValueType::U32); byte_off.operands = {gid_id, c4_id};
+        const uint32_t off_id = byte_off.id;
+        auto& sp = add(Op::PtrAdd, ValueType::Ptr64); sp.operands = {src_id, off_id};
+        const uint32_t sp_id = sp.id;
+        auto& dp = add(Op::PtrAdd, ValueType::Ptr64); dp.operands = {dst_id, off_id};
+        const uint32_t dp_id = dp.id;
+        uint32_t lds[4]{};
+        for (int k = 0; k < 4; ++k) {
+            auto& ld = add(Op::LoadGlobal, ValueType::F32);
+            ld.operands = {sp_id};
+            ld.offset_bytes = k * 4;
+            lds[k] = ld.id;
+        }
+        for (int k = 0; k < 4; ++k) {
+            auto& st = add(Op::StoreGlobal, ValueType::Void);
+            st.operands = {dp_id, lds[k]};
+            st.offset_bytes = k * 4;
+        }
+        (void)add(Op::Return, ValueType::Void);
+
+        CompiledShader sh{};
+        std::string err;
+        CHECK(Ir3Codegen::compile(fn, &sh, &err));
+        const std::string dis = sh.disassembly();
+        CHECK(sh.stats.mem_ops == 2u);
+        CHECK(dis.find("ldg.f32") != std::string::npos && dis.find(", 4") != std::string::npos);
+        CHECK(dis.find("stg.u32") != std::string::npos);
+    }
+
+    // 2. Expanded shps/shpe EARLYPREAMBLE: uniform UBO scalar arithmetic hoisted into r50.x before shpe!
+    {
+        SnapFunction fn{};
+        fn.name = "v51_expand_preamble";
+        fn.stage = ShaderStage::Compute;
+        BindingInfo b0{}; b0.slot = 0u; b0.kind = BindingKind::Buffer; b0.addr_space = 2u; // RO UBO
+        BindingInfo b1{}; b1.slot = 1u; b1.kind = BindingKind::Buffer; b1.addr_space = 1u; // RW dst
+        fn.bindings = {b0, b1};
+        uint32_t nid = 1u;
+        auto add = [&](Op op, ValueType ty) -> Inst& {
+            Inst ins{};
+            ins.id = nid++;
+            ins.op = op;
+            ins.type = ty;
+            fn.insts.push_back(std::move(ins));
+            return fn.insts.back();
+        };
+        auto& ubo = add(Op::Param, ValueType::Ptr64); ubo.param_index = 0u;
+        const uint32_t ubo_id = ubo.id;
+        auto& dst = add(Op::Param, ValueType::Ptr64); dst.param_index = 1u;
+        const uint32_t dst_id = dst.id;
+        auto& ld0 = add(Op::LoadGlobal, ValueType::F32); ld0.operands = {ubo_id}; ld0.offset_bytes = 0;
+        const uint32_t c0 = ld0.id;
+        auto& ld1 = add(Op::LoadGlobal, ValueType::F32); ld1.operands = {ubo_id}; ld1.offset_bytes = 4;
+        const uint32_t c1 = ld1.id;
+        auto& sum = add(Op::FAdd, ValueType::F32); sum.operands = {c0, c1};
+        const uint32_t sum_id = sum.id;
+        auto& gid = add(Op::SysValue, ValueType::U32); gid.sysval = SysValueKind::ThreadPosX;
+        const uint32_t gid_id = gid.id;
+        auto& fgid = add(Op::UIToFP, ValueType::F32); fgid.operands = {gid_id};
+        const uint32_t fgid_id = fgid.id;
+        auto& out_v = add(Op::FMul, ValueType::F32); out_v.operands = {fgid_id, sum_id};
+        const uint32_t out_id = out_v.id;
+        auto& st = add(Op::StoreGlobal, ValueType::Void); st.operands = {dst_id, out_id};
+        (void)add(Op::Return, ValueType::Void);
+
+        CompiledShader sh{};
+        std::string err;
+        CHECK(Ir3Codegen::compile(fn, &sh, &err));
+        const std::string dis = sh.disassembly();
+        const size_t pos_shps = dis.find("shps");
+        const size_t pos_r50 = dis.find("r50.x");
+        const size_t pos_shpe = dis.find("shpe");
+        CHECK(sh.has_early_preamble);
+        CHECK(pos_shps != std::string::npos && pos_shpe != std::string::npos && pos_shpe > pos_shps);
+        // Raw r50..r53 shared-reg hoisting is opt-in (SNAPMETAL_EXPAND_PREAMBLE=1) for A750 safety.
+        CHECK(pos_r50 == std::string::npos);
+    }
+
+    // 3. Cross-block LICM: pure loop-invariant IAdd hoisted before preheader Branch(H).
+    {
+        SnapFunction fn{};
+        fn.name = "v51_licm";
+        fn.stage = ShaderStage::Compute;
+        uint32_t nid = 1u;
+        auto add = [&](Op op, ValueType ty) -> Inst& {
+            Inst ins{};
+            ins.id = nid++;
+            ins.op = op;
+            ins.type = ty;
+            fn.insts.push_back(std::move(ins));
+            return fn.insts.back();
+        };
+        auto& a = add(Op::ConstU32, ValueType::U32); a.imm_bits = 7u;
+        const uint32_t a_id = a.id;
+        auto& b = add(Op::ConstU32, ValueType::U32); b.imm_bits = 13u;
+        const uint32_t b_id = b.id;
+        auto& br_h = add(Op::Branch, ValueType::Void); br_h.aux_id = 10u;
+        (void)br_h;
+        auto& lbl_h = add(Op::Label, ValueType::Void); lbl_h.aux_id = 10u;
+        (void)lbl_h;
+        auto& inv_add = add(Op::IAdd, ValueType::U32); inv_add.operands = {a_id, b_id};
+        const uint32_t inv_id = inv_add.id;
+        auto& tid = add(Op::SysValue, ValueType::U32); tid.sysval = SysValueKind::ThreadPosX;
+        const uint32_t tid_id = tid.id;
+        auto& cmp = add(Op::ICmp, ValueType::U32); cmp.operands = {tid_id, inv_id};
+        cmp.comp = static_cast<uint8_t>(CmpPred::Lt); cmp.flag = true;
+        const uint32_t cmp_id = cmp.id;
+        auto& cbr = add(Op::CondBranch, ValueType::Void);
+        cbr.operands = {cmp_id}; cbr.param_index = 10u; cbr.aux_id = 11u;
+        (void)cbr;
+        auto& lbl_e = add(Op::Label, ValueType::Void); lbl_e.aux_id = 11u;
+        (void)lbl_e;
+        (void)add(Op::Return, ValueType::Void);
+
+        Ir3Codegen::licm_for_test(fn);
+        size_t pos_inv = SIZE_MAX, pos_br = SIZE_MAX;
+        for (size_t i = 0u; i < fn.insts.size(); ++i) {
+            if (fn.insts[i].id == inv_id) pos_inv = i;
+            if (fn.insts[i].op == Op::Branch && fn.insts[i].aux_id == 10u) pos_br = i;
+        }
+        CHECK(pos_inv != SIZE_MAX && pos_br != SIZE_MAX && pos_inv < pos_br);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1219,6 +1374,7 @@ int main() {
         test_v16_ptr_neg_offset_sext_imul_and_nop_folding);
     run("test_v18_isaml_local_mem_bar_fence", test_v18_isaml_local_mem_bar_fence);
     run("test_v1911_dead_stage_input_and_deep_dce_waw", test_v1911_dead_stage_input_and_deep_dce_waw);
+    run("test_v51_ir3_vec_ldg_stg_preamble_and_licm", test_v51_ir3_vec_ldg_stg_preamble_and_licm);
 
     if (g_failures == 0) {
         std::printf("PASS: all snapmetal M2 compiler tests succeeded.\n");

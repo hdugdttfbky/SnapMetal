@@ -543,6 +543,38 @@ struct FlexRenderHint {
     uint32_t array_layers = 1;
 };
 
+/// Geometry of a linear GMEM `BLIT_EVENT_STORE` into one color destination.
+/// The A750 resolve engine writes whole 16-pixel blocks horizontally (and at least 64 bytes), so a
+/// store window ending at `width` really ends at `align16(width)`. That is harmless while the row
+/// pitch covers the padded block (the extra pixels land in row padding), but when the pitch is
+/// tighter (`horiz_unpadded`, only possible for cpp >= 8 with a 64B-aligned imported pitch) the
+/// last block spills into the start of the next row.
+struct LinearStoreGeometry {
+    uint32_t horiz_pitch = 0;    ///< Row bytes the padded block store needs.
+    bool horiz_unpadded = false; ///< horiz_pitch > pitch_bytes.
+    /// First column that cannot be stored directly. Multiple of max(16, 64 / cpp) pixels, so a
+    /// store window clipped to `[.., edge_x0)` ends exactly on a 16-pixel / 64-byte boundary.
+    /// Equals `width` when nothing needs special handling.
+    uint32_t edge_x0 = 0;
+};
+[[nodiscard]] LinearStoreGeometry linear_store_geometry(uint32_t width, uint32_t pitch_bytes,
+                                                        uint32_t cpp) noexcept;
+
+/// How one bin's color store reaches a linear destination that needs protection.
+enum class BinStoreRoute : uint8_t {
+    Direct = 0,                ///< Normal store straight into the destination.
+    ShadowOnly = 1,            ///< Store only into the padded shadow; copied back after the pass.
+    DirectClippedPlusEdge = 2, ///< Store `[x0, edge_x0)` directly + whole bin into the shadow;
+                               ///< only columns `[edge_x0, width)` are copied back.
+};
+[[nodiscard]] BinStoreRoute route_bin_store(bool full_height_shadow,
+                                            bool bottom_row_shadow,
+                                            bool edge_mode,
+                                            bool is_bottom_row,
+                                            uint32_t bin_x0,
+                                            uint32_t bin_w,
+                                            uint32_t edge_x0) noexcept;
+
 /// Native Metal-to-Adreno 750 GMEM tile planner.
 /// Unlike Vulkan turnip/metal2vulkan translators, `StorageMode::Memoryless`
 /// attachments and explicit Apple `imageblock<T>` arenas are placed directly in on-chip GMEM

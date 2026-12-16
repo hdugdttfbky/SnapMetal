@@ -191,6 +191,16 @@ public:
 
     /// Direct entry point for post-RA IR3 basic-block scheduler hazard unit tests.
     static void schedule_basic_blocks_for_test(std::vector<ir3::Insn>& code);
+
+    /// Runs only the SnapIR full-unroll pass (`compile()` runs it first); for IR-level
+    /// equivalence checks of the transformation.
+    static void unroll_loops_for_test(SnapFunction& fn);
+
+    /// Runs only the SnapIR constant-branch folding pass (first pass of `compile()`).
+    static void fold_const_branches_for_test(SnapFunction& fn);
+
+    /// Runs only the SnapIR cross-block LICM pass (hoists loop-invariant pure ops to preheader).
+    static void licm_for_test(SnapFunction& fn);
 };
 
 } // namespace snapmetal::compiler

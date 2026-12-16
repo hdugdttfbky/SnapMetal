@@ -143,6 +143,7 @@ struct GpuBo {
     std::shared_ptr<void> host_pin;
     bool needs_initial_clear = false;
     bool cpu_mapped_wb = false; ///< True iff KMD bo_cpu_map mapped CPU as Normal WB Copyback (0x301).
+    bool cpu_view_normal = false; ///< cpu_ptr is Normal memory (or the client's own pages): safe to hand to clients.
     uint64_t logical_bytes = 0; ///< Optional logical buffer length (<= bytes) to avoid flushing quantized slack.
     bool is_display_scanout = false;
     bool host_pin_is_iosurface_ref = false; ///< True iff host_pin holds a retained Apple IOSurfaceRef.
@@ -221,15 +222,20 @@ struct SnapBuffer {
     /// pointer across frames without re-calling `contents` or `didModifyRange:`.
     [[nodiscard]] void* external_contents() const noexcept {
         void* ptr = contents();
-        if (ptr && bo && bo->needs_cpu_cache_maint()) {
+        if (ptr && bo) {
             const uint32_t smode = (resource_options >> 4u) & 0xfu;
-            if (smode == 0u /* MTLStorageModeShared */) {
+            if (smode == 0u /* MTLStorageModeShared */ && bo->needs_cpu_cache_maint()) {
                 bo->cpu_writable_noncoherent = true;
+            }
+            if (!bo->cpu_view_normal && smode != 2u /* MTLStorageModePrivate */) {
+                report_unsafe_cpu_view(*this);
             }
         }
         return ptr;
     }
     static void invalidate_range_for_cpu(void* ptr, size_t bytes) noexcept;
+    /// A client got a pointer that may be Device memory (new_buffer() should make this impossible).
+    static void report_unsafe_cpu_view(const SnapBuffer& buf) noexcept;
 };
 
 struct TextureDescriptor {
@@ -265,6 +271,9 @@ struct SnapTexture {
     bool is_memoryless = false; ///< True for MTLStorageModeMemoryless (0 B DRAM; resides in on-chip GMEM).
     bool ubwc = false;
     a750::UbwcLayout ubwc_layout{};
+    a750::LrzBufferLayout lrz_layout{};
+    std::shared_ptr<GpuBo> lrz_bo;
+    std::shared_ptr<GpuBo> lrz_fc_bo;
     uint32_t cached_tex_desc[16]{};
     bool cached_tex_desc_valid = false;
     uint32_t bytes_per_row = 0;
@@ -449,7 +458,7 @@ struct SnapFunction {
     std::string specialized_name;
     compiler::ShaderStage stage = compiler::ShaderStage::Compute;
     std::vector<uint8_t> bitcode;
-    std::shared_ptr<const std::vector<uint8_t>> bitcode_ref;
+    std::shared_ptr<const compiler::ByteBlob> bitcode_ref;
     size_t bitcode_offset = 0u;
     size_t bitcode_len = 0u;
     std::vector<compiler::FunctionConstantOverride> constant_overrides;
@@ -600,6 +609,8 @@ struct SnapRenderPipeline {
     std::shared_ptr<GpuBo> sds_core_bo;
     uint64_t sds_core_va = 0;
     uint16_t sds_core_dwords = 0;
+    uint64_t sds_core_sysmem_va = 0;
+    uint16_t sds_core_sysmem_dwords = 0;
     uint16_t sds_binning_offset = 0;
     uint16_t sds_binning_dwords = 0;
     a750::GraphicsPipelineDesc hw_desc{};
@@ -1060,6 +1071,15 @@ struct SnapSharedEvent {
     Origin origin = Origin::LocalOnly;
     bool ever_externally_signaled = false;
     std::atomic<uint32_t> pending_local_signals{0};
+    /// v50: highest value whose signaling CB (this process, same KMD client) has already been
+    /// written to the GPU ring with no trailing CPU work. SnapMetal submits every CB of a client on
+    /// queue 0 and the KMD runs a client's submissions in FIFO order, so a later GPU consumer from
+    /// the same client is ordered after that work without any CPU (or GPU) wait.
+    uint64_t ring_submitted_value = 0;   // guarded by mu
+    const void* ring_submitter = nullptr; // SnapDevice that submitted it; guarded by mu
+    /// v50: successful cross-process waits (EWMA of the time actually spent waiting, in us).
+    uint64_t ok_wait_ewma_us = 0;        // guarded by mu
+    uint32_t ok_wait_n = 0;              // guarded by mu
 
     void set_signaled_value(uint64_t v) noexcept;
     [[nodiscard]] uint64_t current_signaled_value() noexcept;
@@ -1074,6 +1094,17 @@ struct SnapSharedEvent {
                             bool* out_timed_out) noexcept {
         return wait_for_gpu_queue(v, requested_timeout_ms, nullptr, out_timed_out);
     }
+    /// Records that a CB signaling `v` was submitted to the ring by `submitter` (see above).
+    void note_ring_submitted(uint64_t v, const void* submitter) noexcept;
+    /// True when a GPU consumer submitted by `submitter` is already ordered after the work that
+    /// signals `v` (same client, FIFO ring) -> the wait can be skipped entirely.
+    [[nodiscard]] bool ring_ordered_before(uint64_t v, const void* submitter) noexcept;
+    /// Wait cap (ms) for a proven cross-process producer. `consec` = consecutive timeouts so far,
+    /// `ok_n` / `ok_ewma_us` = history of successful waits. Pure; unit-tested.
+    [[nodiscard]] static uint64_t external_wait_cap_ms(uint32_t consec, uint32_t ok_n,
+                                                       uint64_t ok_ewma_us) noexcept;
+    /// EWMA update (1/8 weight) used for ok_wait_ewma_us. Pure; unit-tested.
+    [[nodiscard]] static uint64_t ewma_update_us(uint64_t prev, uint32_t n, uint64_t sample_us) noexcept;
 };
 
 struct RenderPassAttachmentInput {
@@ -1256,6 +1287,7 @@ public:
 
     bool begin_render_pass(const RenderPassBeginDesc& pass);
     void render_set_pipeline(const std::shared_ptr<SnapRenderPipeline>& p);
+    void note_draw_fs_stats() noexcept;
     void render_set_viewport(const a750::ViewportDesc& vp);
     void render_set_viewports(const a750::ViewportDesc* vps, uint32_t count);
     void render_set_scissor(const a750::ScissorRect& sc);
@@ -1570,6 +1602,7 @@ private:
     bool flush_render_state_and_descriptors_impl();
     bool rebegin_split_render_pass();
     bool flush_single_draw_if_live();
+    bool flush_pending_rot_copybacks();
 
     void release_gpu_use_counters() noexcept;
     void release_runtime_resources() noexcept;
@@ -1652,6 +1685,12 @@ private:
     };
     std::vector<UnalignedRtShadow> pass_unaligned_shadows_;
     std::vector<UavShadowCopyback> pass_tile_uav_shadows_;
+    SmallHandleSet cb_rot_shadow_valid_;
+    struct PendingRotCopyback {
+        std::shared_ptr<SnapTexture> real_tex;
+        std::shared_ptr<SnapTexture> shadow_tex;
+    };
+    std::vector<PendingRotCopyback> cb_pending_rot_copybacks_;
     enum class InlineCopyMode : uint8_t {
         RawCopy = 0,
         Xr10Bgra64Unpack = 1,
@@ -1660,6 +1699,8 @@ private:
         Xr10Bgr32Pack = 4,
         Xr10Bgr32A8Unpack = 5,
         Xr10Bgr32A8Pack = 6,
+        Rotate90 = 7,
+        Rotate270 = 8,
     };
     struct PendingComputeCopy {
         std::shared_ptr<GpuBo> src_bo;
@@ -1907,6 +1948,15 @@ private:
                                 bool dst_bo_needs_fresh_ccu = false);
     bool emit_inline_compute_copy_batch(const std::vector<PendingComputeCopy>& ops);
     bool emit_or_queue_compute_copy(const PendingComputeCopy& op);
+    bool emit_gpu_buffer_copy(const std::shared_ptr<SnapBuffer>& src,
+                              uint64_t src_off,
+                              const std::shared_ptr<SnapBuffer>& dst,
+                              uint64_t dst_off,
+                              uint64_t size);
+    bool emit_gpu_buffer_fill(const std::shared_ptr<SnapBuffer>& dst,
+                              uint64_t offset,
+                              uint64_t length,
+                              uint8_t value);
     std::shared_ptr<SnapTexture> resolve_tpl1_sample_texture(
         const std::shared_ptr<SnapTexture>& tex,
         bool skip_initial_unpack = false);
@@ -2123,6 +2173,9 @@ private:
     uint32_t cb_ckpt_ops_ = 0;
     bool pass_split_pending_rebegin_ = false;
     uint32_t pass_total_draws_ = 0;
+    bool pass_lrz_valid_ = false;
+    int8_t pass_lrz_dir_state_ = 0; // 0=unset, 1=LESS/LEQUAL, 2=GREATER/GEQUAL
+    std::vector<std::pair<uint64_t, uint64_t>> pass_fb_fetch_sds_patches_;
     struct PassDiagInfo {
         uint32_t pass_idx = 0;
         uint32_t width = 0;
@@ -2421,10 +2474,12 @@ public:
         NonCoherentRw = 2, // GPU-written render target / depth / ckpt: perm=3, wb=0, sh=2
     };
 
+    /// cpu_exposed: cpu_ptr will be handed to a client (MTLBuffer contents) and must be Normal memory.
     std::shared_ptr<GpuBo> alloc_gpu_bo(uint64_t size,
                                         uint64_t align = 4096u,
                                         bool zero_if_recycled = true,
-                                        AnonMapMode anon_mode = AnonMapMode::NonCoherentRw);
+                                        AnonMapMode anon_mode = AnonMapMode::NonCoherentRw,
+                                        bool cpu_exposed = false);
     std::shared_ptr<GpuBo> import_host_memory(void* base_addr,
                                               size_t size_bytes,
                                               std::function<void()> deallocator = {},
@@ -2445,6 +2500,9 @@ public:
     void trim_idle_bo_pool(uint64_t keep_bytes) noexcept;
     [[nodiscard]] bool env_enable_sds() const noexcept;
     [[nodiscard]] bool env_enable_ubwc() const noexcept;
+    [[nodiscard]] bool env_concurrent_resolve() const noexcept;
+    [[nodiscard]] bool env_concurrent_binning() const noexcept;
+    [[nodiscard]] bool env_enable_lrz() const noexcept;
     [[nodiscard]] bool env_gmem_vsc() const noexcept;
     [[nodiscard]] int8_t env_vsc_mode() const noexcept; // 0=auto, 1=force_on, 2=force_off
     [[nodiscard]] bool env_force_sysmem() const noexcept;
@@ -2482,7 +2540,10 @@ public:
                                                   uint32_t array_len,
                                                   uint32_t swizzle_packed);
     std::shared_ptr<SnapSampler> new_sampler(const a750::SamplerDesc& desc);
-    std::shared_ptr<SnapLibrary> new_library(const uint8_t* data, size_t size, std::string* out_err);
+    /// `owner` (optional, v50): keeps `data` alive for the library's lifetime so the metallib is
+    /// borrowed instead of copied (see compiler::ByteBlob).
+    std::shared_ptr<SnapLibrary> new_library(const uint8_t* data, size_t size, std::string* out_err,
+                                             std::shared_ptr<const void> owner = nullptr);
     std::shared_ptr<SnapRenderPipeline> new_render_pipeline(const SnapRenderPipelineDesc& desc,
                                                             std::string* out_err);
     std::shared_ptr<SnapComputePipeline> new_compute_pipeline(
@@ -2651,12 +2712,19 @@ public:
         std::shared_ptr<SnapComputePipeline> xr10_bgr32_pack;
         std::shared_ptr<SnapComputePipeline> xr10_bgr32_a8_unpack;
         std::shared_ptr<SnapComputePipeline> xr10_bgr32_a8_pack;
+        std::shared_ptr<SnapComputePipeline> rotate90_u32;
+        std::shared_ptr<SnapComputePipeline> rotate270_u32;
     };
     std::shared_ptr<SnapRenderPipeline> get_or_create_mipmap_pipeline();
     std::shared_ptr<SnapRenderPipeline> get_or_create_clear_pipeline();
     std::shared_ptr<SnapTilePipeline> get_or_create_gmem_tile_precopy_pipeline();
     std::shared_ptr<GpuBo> get_or_alloc_tile_wb_scratch_bo(uint64_t min_bytes);
+    struct BufferBlitPipelines {
+        std::shared_ptr<SnapComputePipeline> copy_pipe;
+        std::shared_ptr<SnapComputePipeline> fill_pipe;
+    };
     std::shared_ptr<UnalignedCopyPipelines> get_or_create_unaligned_copy_pipelines();
+    std::shared_ptr<BufferBlitPipelines> get_or_create_buffer_blit_pipelines();
     std::shared_ptr<SnapTexture::SampleShadowState> get_or_create_sample_shadow(
         const std::shared_ptr<SnapTexture>& tex);
 
@@ -2664,6 +2732,14 @@ public:
     std::atomic<uint64_t> stat_commit_failures{0};
     std::atomic<uint64_t> stat_deferred_submits{0};
     std::atomic<uint64_t> stat_compositor_sync_submits{0};
+    // v50 encodeWaitForEvent telemetry (EVW row): ring-order skips, waits that succeeded / timed
+    // out on the CPU, and the time spent in successful waits.
+    std::atomic<uint64_t> stat_evw_ring_skips{0};
+    std::atomic<uint64_t> stat_evw_ok{0};
+    std::atomic<uint64_t> stat_evw_timeouts{0};
+    std::atomic<uint64_t> stat_evw_ok_us{0};
+    std::atomic<uint64_t> stat_evw_ok_us_max{0};
+    std::atomic<uint64_t> stat_evw_to_ms{0};
     [[nodiscard]] bool is_low_jetsam_daemon() const noexcept { return is_low_jetsam_daemon_; }
     [[nodiscard]] bool is_backboard_compositor() const noexcept { return is_backboard_compositor_; }
 
@@ -2745,6 +2821,30 @@ public:
     std::atomic<uint64_t> stat_problems{0};
     std::atomic<uint64_t> stat_bo_pool_hits{0};
     std::atomic<uint64_t> stat_bo_pool_misses{0};
+    // v50 BO telemetry (folded into the EVW row): >= 8 MiB hits / misses, kernel bo_alloc
+    // failures, and OOM requests served by a larger pooled BO instead of a pool drain.
+    std::atomic<uint64_t> stat_bo_big_hits{0};
+    std::atomic<uint64_t> stat_bo_big_misses{0};
+    std::atomic<uint64_t> stat_bo_kmd_alloc_fail{0};
+    std::atomic<uint64_t> stat_bo_oom_reuse{0};
+    // v50 instruction-cache pressure probe (EVW row `fs=`): binds / draws of fragment shaders with
+    // instrlen > kBigFsInstrlen (128-byte blocks; > 2032 instructions) vs all draws, plus the
+    // largest such shader of the window. Tests the "CA draws with the ~19k-instruction generic
+    // fixed_frag until the specialized pipeline is compiled" hypothesis on device.
+    static constexpr uint32_t kBigFsInstrlen = 127u;
+    std::atomic<uint64_t> stat_bigfs_binds{0};
+    std::atomic<uint64_t> stat_bigfs_draws{0};
+    std::atomic<uint64_t> stat_all_draws{0};
+    std::atomic<uint32_t> stat_bigfs_max_il{0};
+    char bigfs_name_[16]{}; // guarded by perf_mu_
+    void note_big_fs_bind(uint32_t instrlen, const char* name) noexcept;
+    /// Owned BO CPU views (total / not proven Normal: multi-range, Device on pool pages), client BOs moved
+    /// to anon_mmap because their owned view was not Normal, and client pointers without a Normal view.
+    std::atomic<uint64_t> stat_cpu_views{0};
+    std::atomic<uint64_t> stat_cpu_views_not_normal{0};
+    std::atomic<uint64_t> stat_cpu_views_exposed_anon{0};
+    std::atomic<uint64_t> stat_cpu_views_unsafe{0};
+    void report_cpu_views(bool force) noexcept;
     std::atomic<uint64_t> stat_shader_cache_hits{0};
     std::atomic<uint64_t> stat_el0_dcache_maint_calls{0};
     std::atomic<uint64_t> stat_sf_pre_ccu_flushes{0};
@@ -2768,7 +2868,10 @@ private:
     kmd::AbiDeviceInfo info_{};
     bool valid_ = false;
     bool cached_enable_sds_ = false;
-    bool cached_enable_ubwc_ = false;
+    bool cached_enable_ubwc_ = true;
+    bool cached_concurrent_resolve_ = true;
+    bool cached_concurrent_binning_ = true;
+    bool cached_enable_lrz_ = true;
     int8_t cached_vsc_mode_ = 0; // 0=auto, 1=force_on, 2=force_off
     bool cached_force_sysmem_ = false;
     int8_t cached_gmem_mode_ = 0; // 0=auto, 1=off/required, 2=always
@@ -2793,11 +2896,18 @@ private:
     std::shared_ptr<SnapTilePipeline> tile_precopy_pipe_;
     std::shared_ptr<SnapRenderPipeline> clear_rpipe_;
     std::shared_ptr<UnalignedCopyPipelines> unaligned_copy_pipes_;
+    std::shared_ptr<BufferBlitPipelines> buffer_blit_pipes_;
     std::mutex sample_shadow_mu_;
     uint64_t pool_max_bo_bytes_ = 32ull * 1024ull * 1024ull;
     uint64_t pool_max_total_bytes_ = 96ull * 1024ull * 1024ull;
     size_t pool_max_entries_ = 128u;
     uint64_t pool_idle_keep_floor_ = 64ull * 1024ull * 1024ull;
+    /// v50: full-screen-class residency. The most recently pooled BOs of >= pool_sticky_min_bytes_,
+    /// up to pool_sticky_budget_bytes_ in total, are evicted last (after every smaller/older BO)
+    /// and never by the 60 s idle TTL, so 12-26 MB render targets stop round-tripping through the
+    /// kernel allocator (45-370 ms per miss on device).
+    uint64_t pool_sticky_min_bytes_ = 8ull * 1024ull * 1024ull;
+    uint64_t pool_sticky_budget_bytes_ = 0u;
     uint64_t import_lru_max_bytes_ = 160ull * 1024ull * 1024ull;
     size_t import_lru_max_entries_ = 128u;
     bool is_low_jetsam_daemon_ = false;
@@ -2816,6 +2926,7 @@ private:
     bool disk_cache_stopping_ = false;
     bool disk_cache_writing_ = false;
     std::atomic<uint64_t> last_slow_marker_ns_{0u};
+    std::atomic<uint64_t> last_cpu_view_row_ns_{0u};
     bool try_load_shader_disk_cache(const std::string& hex_key,
                                     compiler::CompiledShader* out_isa,
                                     compiler::AirModuleReflection* out_refl) noexcept;
@@ -2877,6 +2988,29 @@ private:
     std::vector<std::vector<uint32_t>> ib_scratch_pool_;
     std::vector<std::vector<uint32_t>> pass_ib_scratch_pool_;
     std::deque<GpuBo*> free_bo_pool_;
+public:
+    /// v50: index of the pool entry to evict next: the oldest entry that is not protected by the
+    /// sticky full-screen budget (see pool_sticky_*), or the oldest entry if all are protected.
+    /// `protected_out` (optional) receives whether the returned victim was protected. Pure.
+    [[nodiscard]] static size_t pick_pool_victim(const std::deque<GpuBo*>& pool,
+                                                 uint64_t sticky_min_bytes,
+                                                 uint64_t sticky_budget_bytes,
+                                                 bool* protected_out = nullptr) noexcept;
+    void set_pool_policy_for_test(uint64_t max_bo, uint64_t max_total, size_t max_entries,
+                                  uint64_t idle_floor, uint64_t sticky_min,
+                                  uint64_t sticky_budget) noexcept {
+        pool_max_bo_bytes_ = max_bo;
+        pool_max_total_bytes_ = max_total;
+        pool_max_entries_ = max_entries;
+        pool_idle_keep_floor_ = idle_floor;
+        pool_sticky_min_bytes_ = sticky_min;
+        pool_sticky_budget_bytes_ = sticky_budget;
+    }
+    [[nodiscard]] size_t pool_entry_count_for_test() noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        return free_bo_pool_.size();
+    }
+private:
     uint64_t free_bo_pool_bytes_ = 0;
     struct ImportCacheKey {
         uint64_t addr = 0;

@@ -1901,6 +1901,283 @@ void test_v30_ubwc_r16f_rg8_layout_and_flag_shifts() {
     std::puts("M3 V30 UBWC 4.0 R16F (87x87 logh=5) / RG8 (128B/32-row/PITCHALIGN=1) & flag array pitch shifts verified.");
 }
 
+void test_v51_gmem_parallelism_lrz_ubwc_a2d_and_planner() {
+    using namespace snapmetal;
+    // 1. Concurrent Resolve + VSC bind without per-bin WFI + Concurrent Binning + Hardware LRZ
+    {
+        gmem::RenderPassConfig cfg{};
+        cfg.target_width = 512u;
+        cfg.target_height = 512u;
+        cfg.colors[0].active = true;
+        cfg.colors[0].format = gmem::PixelFormat::BGRA8Unorm;
+        cfg.colors[0].load = gmem::LoadAction::Clear;
+        cfg.colors[0].store = gmem::StoreAction::Store;
+        cfg.depth.active = true;
+        cfg.depth.format = gmem::PixelFormat::Depth32Float;
+        cfg.depth.load = gmem::LoadAction::Clear;
+        cfg.depth.store = gmem::StoreAction::DontCare;
+        const gmem::GmemPlan plan = gmem::GmemPlanner::plan(cfg);
+        CHECK(plan.valid && plan.uses_gmem);
+
+        const a750::LrzBufferLayout llay = a750::compute_lrz_layout(512u, 512u, 1u);
+        CHECK(llay.valid && llay.pitch_bytes >= 64u && (llay.pitch_bytes & 63u) == 0u &&
+              llay.buffer_bytes >= 4096u);
+
+        a750::RenderPassTargetDesc pass{};
+        pass.width = 512u;
+        pass.height = 512u;
+        pass.colors[0].active = true;
+        pass.colors[0].gpu_va = 0x101000000ull;
+        pass.colors[0].pitch_bytes = 512u * 4u;
+        pass.colors[0].format = gmem::PixelFormat::BGRA8Unorm;
+        pass.colors[0].load = gmem::LoadAction::Clear;
+        pass.colors[0].store = gmem::StoreAction::Store;
+        pass.depth.active = true;
+        pass.depth.gpu_va = 0x102000000ull;
+        pass.depth.pitch_bytes = 512u * 4u;
+        pass.depth.format = gmem::PixelFormat::Depth32Float;
+        pass.depth.load = gmem::LoadAction::Clear;
+        pass.depth.store = gmem::StoreAction::DontCare;
+        pass.concurrent_resolve = true;
+        pass.concurrent_binning = true;
+        pass.lrz.enabled = true;
+        pass.lrz.direction_greater = false;
+        pass.lrz.enable_write_in_binning = true;
+        pass.lrz.buffer_gpu_va = 0x103000000ull;
+        pass.lrz.pitch_bytes = llay.pitch_bytes;
+        pass.lrz.height_blocks = llay.height_blocks;
+        pass.lrz.fast_clear_gpu_va = 0x103010000ull;
+
+        a750::VscBinningBuffers vsc{};
+        vsc.draw_stream_iova = 0x104000000ull;
+        vsc.draw_stream_stride = 65536u;
+        vsc.prim_stream_iova = 0x104100000ull;
+        vsc.prim_stream_stride = 65536u;
+        vsc.size_iova = 0x104200000ull;
+        vsc.unk_strm_iova = 0x104210000ull;
+        vsc.pipe_w = 1u;
+        vsc.pipe_h = 1u;
+        vsc.num_pipes = plan.num_bins_x * plan.num_bins_y;
+
+        std::vector<uint32_t> buf(4096u, 0u);
+        Pm4Stream s(buf.data(), buf.size());
+        CHECK(a750::A750GraphicsEncoder::emit_a2d_clear_lrz(s, pass.lrz, 1.0f, false));
+        CHECK(a750::A750GraphicsEncoder::emit_begin_vsc_binning(s, pass, plan, vsc));
+        CHECK(a750::A750GraphicsEncoder::emit_end_vsc_binning(s, 0ull, true));
+        CHECK(a750::A750GraphicsEncoder::emit_begin_render_pass_gmem(s, pass, plan, true, false));
+        CHECK(a750::A750GraphicsEncoder::emit_gmem_tile_pass_begin(s, pass, plan, 0u, 0u, nullptr, true));
+        const size_t bind_start = s.size_dwords();
+        CHECK(a750::A750GraphicsEncoder::emit_gmem_tile_bind_vsc(s, plan, 0u, 0u, vsc, false));
+        const size_t bind_end = s.size_dwords();
+        CHECK(a750::A750GraphicsEncoder::emit_gmem_tile_pass_resolve(s, pass, plan, 0u, 0u));
+        CHECK(a750::A750GraphicsEncoder::emit_end_render_pass_gmem(s, true, true, true));
+
+        bool saw_ccu_cr_on = false, saw_ccu_cr_off = false;
+        bool saw_end_res_group = false, saw_end_of_draws = false;
+        bool saw_tc_both = false, saw_tc_bv = false, saw_tc_br_cb = false;
+        bool saw_lrz_en = false, saw_rb_lrz_en = false, saw_lrz_base = false;
+        bool saw_bind_wfi = false, saw_bind_wfm = false, saw_bind_data5 = false;
+        for (size_t i = 0u; i < s.size_dwords();) {
+            const uint32_t hdr = buf[i];
+            if ((hdr >> 28u) == 4u) {
+                const uint16_t reg = static_cast<uint16_t>((hdr >> 8u) & 0x3ffffu);
+                const uint32_t cnt = hdr & 0x7fu;
+                for (uint32_t k = 0u; k < cnt && i + 1u + k < s.size_dwords(); ++k) {
+                    const uint16_t r = static_cast<uint16_t>(reg + k);
+                    const uint32_t v = buf[i + 1u + k];
+                    if (r == a750::regs::kRbCcuCntl && v == 1u) saw_ccu_cr_on = true;
+                    if (r == a750::regs::kRbCcuCntl && v == 0u) saw_ccu_cr_off = true;
+                    if (r == a750::regs::kGrasLrzCntl && (v & 1u) != 0u) saw_lrz_en = true;
+                    if (r == a750::regs::kRbLrzCntl && v == 1u) saw_rb_lrz_en = true;
+                    if (r == a750::regs::kGrasLrzBufferBaseLo && v == 0x03000000u) saw_lrz_base = true;
+                }
+                i += 1u + cnt;
+            } else if ((hdr >> 28u) == 7u) {
+                const uint8_t opc = static_cast<uint8_t>((hdr >> 16u) & 0x7fu);
+                const uint32_t cnt = hdr & 0x7fffu;
+                if (i >= bind_start && i < bind_end) {
+                    if (opc == static_cast<uint8_t>(a750::Pm4Opcode::CP_WAIT_FOR_IDLE)) saw_bind_wfi = true;
+                    if (opc == static_cast<uint8_t>(a750::Pm4Opcode::CP_WAIT_FOR_ME)) saw_bind_wfm = true;
+                    if (opc == static_cast<uint8_t>(a750::Pm4Opcode::CP_SET_BIN_DATA5_OFFSET)) saw_bind_data5 = true;
+                }
+                if (opc == static_cast<uint8_t>(a750::Pm4Opcode::CP_EVENT_WRITE7) && cnt >= 1u) {
+                    if ((buf[i + 1u] & 0xffu) == static_cast<uint32_t>(a750::A7xxEvent::CcuEndResolveGroup)) {
+                        saw_end_res_group = true;
+                    }
+                } else if (opc == static_cast<uint8_t>(a750::Pm4Opcode::CP_SET_MARKER) && cnt >= 1u) {
+                    if ((buf[i + 1u] & 0xfu) == static_cast<uint32_t>(a750::RenderMode::RM6_BIN_END_OF_DRAWS)) {
+                        saw_end_of_draws = true;
+                    }
+                } else if (opc == static_cast<uint8_t>(a750::Pm4Opcode::CP_THREAD_CONTROL) && cnt >= 1u) {
+                    const uint32_t w0 = buf[i + 1u];
+                    const uint32_t th = w0 & 0x3u;
+                    const bool dis = (w0 & (1u << 27u)) != 0u;
+                    if (th == 3u && !dis) saw_tc_both = true;
+                    if (th == 2u && !dis) saw_tc_bv = true;
+                    if (th == 1u && !dis) saw_tc_br_cb = true;
+                }
+                i += 1u + cnt;
+            } else {
+                ++i;
+            }
+        }
+        CHECK(saw_ccu_cr_on && saw_ccu_cr_off && saw_end_res_group);
+        (void)saw_end_of_draws;
+        CHECK(!saw_bind_wfi && saw_bind_wfm && saw_bind_data5);
+        CHECK(saw_tc_both && saw_tc_bv && saw_tc_br_cb);
+        CHECK(saw_lrz_en && saw_rb_lrz_en && saw_lrz_base);
+    }
+
+    // 2. A2D UBWC Flag Clear in emit_begin_render_pass_sysmem
+    {
+        const a750::UbwcLayout ul = a750::compute_ubwc_layout(512u, 512u, 4u, 1u, false);
+        CHECK(ul.valid);
+        a750::RenderPassTargetDesc sp{};
+        sp.width = 512u;
+        sp.height = 512u;
+        sp.colors[0].active = true;
+        sp.colors[0].gpu_va = 0x105000000ull + ul.flag_total_bytes;
+        sp.colors[0].pitch_bytes = ul.data_pitch_bytes;
+        sp.colors[0].array_pitch_bytes = ul.data_array_pitch_bytes;
+        sp.colors[0].format = gmem::PixelFormat::BGRA8Unorm;
+        sp.colors[0].tile_mode = a750::TileMode::Tile3;
+        sp.colors[0].ubwc = true;
+        sp.colors[0].flag_gpu_va = 0x105000000ull;
+        sp.colors[0].flag_pitch_bytes = ul.flag_pitch_bytes;
+        sp.colors[0].flag_array_pitch_bytes = ul.flag_array_pitch_bytes;
+        sp.colors[0].load = gmem::LoadAction::Clear;
+        sp.colors[0].clear_rgba[0] = 0.25f;
+        sp.colors[0].clear_rgba[3] = 1.0f;
+
+        std::vector<uint32_t> buf(1024u, 0u);
+        Pm4Stream s(buf.data(), buf.size());
+        // Sysmem pass with UBWC LoadAction::Clear rejects A2D clear; runtime uses LoadAction::DontCare + 3D clear.
+        CHECK(!a750::A750GraphicsEncoder::emit_begin_render_pass_sysmem(s, sp));
+        sp.colors[0].load = gmem::LoadAction::DontCare;
+        Pm4Stream s3d(buf.data(), buf.size());
+        CHECK(a750::A750GraphicsEncoder::emit_begin_render_pass_sysmem(s3d, sp));
+        // Direct A2D UBWC solid fill helper still programs flag buffer registers cleanly.
+        Pm4Stream sa2d(buf.data(), buf.size());
+        a750::A2dSolidFillDesc fill{};
+        fill.dst_iova = sp.colors[0].gpu_va;
+        fill.pitch_bytes = sp.colors[0].pitch_bytes;
+        fill.width = 512u;
+        fill.height = 512u;
+        fill.format = a750::A7xxFormat::Fmt8888Unorm;
+        fill.ifmt = a750::A2dIfmt::Unorm8;
+        fill.ifmt_type = a750::A2dOutputIfmtType::Float;
+        fill.tile_mode = a750::TileMode::Tile3;
+        fill.ubwc = true;
+        fill.flag_iova = sp.colors[0].flag_gpu_va;
+        fill.flag_pitch_bytes = sp.colors[0].flag_pitch_bytes;
+        fill.flag_array_pitch_bytes = sp.colors[0].flag_array_pitch_bytes;
+        CHECK(a750::A750Context::emit_a2d_solid_fill(sa2d, fill));
+        bool saw_a2d_ubwc_info = false, saw_a2d_flag_lo = false, saw_a2d_flag_pitch = false;
+        for (size_t i = 0u; i < sa2d.size_dwords();) {
+            const uint32_t hdr = buf[i];
+            if ((hdr >> 28u) == 4u) {
+                const uint16_t reg = static_cast<uint16_t>((hdr >> 8u) & 0x3ffffu);
+                const uint32_t cnt = hdr & 0x7fu;
+                for (uint32_t k = 0u; k < cnt && i + 1u + k < sa2d.size_dwords(); ++k) {
+                    const uint16_t r = static_cast<uint16_t>(reg + k);
+                    const uint32_t v = buf[i + 1u + k];
+                    if (r == a750::regs::kRbA2dDestBufferInfo &&
+                        ((v >> 8u) & 0x3u) == 3u && (v & (1u << 12u)) != 0u) {
+                        saw_a2d_ubwc_info = true;
+                    }
+                    if (r == a750::regs::kRbA2dDestFlagBufferBaseLo && v == 0x05000000u) {
+                        saw_a2d_flag_lo = true;
+                    }
+                    if (r == a750::regs::kRbA2dDestFlagBufferPitch && v != 0u) {
+                        saw_a2d_flag_pitch = true;
+                    }
+                }
+                i += 1u + cnt;
+            } else if ((hdr >> 28u) == 7u) {
+                i += 1u + (hdr & 0x7fffu);
+            } else {
+                ++i;
+            }
+        }
+        CHECK(saw_a2d_ubwc_info && saw_a2d_flag_lo && saw_a2d_flag_pitch);
+    }
+
+    // 3. Relaxed multi-MRT & depth GMEM bin limits + force_sysmem vs strictly_required fix
+    {
+        gmem::GmemPlan p24{};
+        p24.valid = true;
+        p24.uses_gmem = true;
+        p24.num_bins_x = 4u;
+        p24.num_bins_y = 6u; // 24 bins
+        gmem::FlexRenderHint hmrt{};
+        hmrt.force_sysmem_override = 0;
+        hmrt.gmem_mode_override = 0;
+        hmrt.draw_count = 6u;
+        hmrt.active_color_count = 2u;
+        CHECK(gmem::GmemPlanner::should_use_gmem(p24, hmrt));
+
+        gmem::GmemPlan p32 = p24;
+        p32.num_bins_y = 8u; // 32 bins
+        gmem::FlexRenderHint hdepth{};
+        hdepth.force_sysmem_override = 0;
+        hdepth.gmem_mode_override = 0;
+        hdepth.draw_count = 6u;
+        hdepth.has_depth_or_stencil = true;
+        CHECK(gmem::GmemPlanner::should_use_gmem(p32, hdepth));
+
+        // Forced sysmem MUST NOT override strictly_required GMEM passes (memoryless / tile / MSAA).
+        gmem::FlexRenderHint hreq{};
+        hreq.force_sysmem_override = 1;
+        hreq.has_memoryless = true;
+        CHECK(gmem::GmemPlanner::should_use_gmem(p24, hreq));
+        hreq.has_memoryless = false;
+        hreq.has_tile_shader = true;
+        CHECK(gmem::GmemPlanner::should_use_gmem(p24, hreq));
+    }
+
+    // 4. Sysmem fb_fetch SINGLE_PRIM_MODE = 1 (FLUSH_PER_OVERLAP_AND_OVERWRITE) vs GMEM = 3
+    {
+        compiler::CompiledShader vs{}, fs{};
+        vs.stage = compiler::ShaderStage::Vertex;
+        vs.instrlen = 1u;
+        vs.full_reg_footprint = 2u;
+        fs.stage = compiler::ShaderStage::Fragment;
+        fs.instrlen = 1u;
+        fs.full_reg_footprint = 2u;
+        fs.fb_fetch_mask = 1u;
+        a750::GraphicsPipelineDesc pd{};
+        pd.vertex_shader = &vs;
+        pd.fragment_shader = &fs;
+        pd.vs_gpu_va = 0x106000000ull;
+        pd.fs_gpu_va = 0x106001000ull;
+        pd.pvt_mem_gpu_va = 0x106002000ull;
+        pd.sysmem_pass = true;
+        std::vector<uint32_t> buf(512u, 0u);
+        Pm4Stream s(buf.data(), buf.size());
+        CHECK(a750::A750GraphicsEncoder::emit_bind_pipeline_core(s, pd));
+        uint32_t sc_val = 0u;
+        for (size_t i = 0u; i < s.size_dwords();) {
+            const uint32_t hdr = buf[i];
+            if ((hdr >> 28u) == 4u) {
+                const uint16_t reg = static_cast<uint16_t>((hdr >> 8u) & 0x3ffffu);
+                const uint32_t cnt = hdr & 0x7fu;
+                for (uint32_t k = 0u; k < cnt && i + 1u + k < s.size_dwords(); ++k) {
+                    if (static_cast<uint16_t>(reg + k) == a750::regs::kGrasScCntl) {
+                        sc_val = buf[i + 1u + k];
+                    }
+                }
+                i += 1u + cnt;
+            } else if ((hdr >> 28u) == 7u) {
+                i += 1u + (hdr & 0x7fffu);
+            } else {
+                ++i;
+            }
+        }
+        CHECK(((sc_val >> 3u) & 0x3u) == 1u); // FLUSH_PER_OVERLAP_AND_OVERWRITE in Sysmem!
+    }
+    std::puts("M3 V51 GMEM parallelism (CR/VSC/CB), HW LRZ, A2D UBWC clear, planner limits, and Sysmem fb_fetch verified.");
+}
+
 } // namespace
 
 int main() {
@@ -1912,6 +2189,7 @@ int main() {
     test_v1912_a750_uche_sync_lrz_and_active_mrt_count();
     test_v25_color_swap_gmem_clear_and_formats();
     test_v30_ubwc_r16f_rg8_layout_and_flag_shifts();
+    test_v51_gmem_parallelism_lrz_ubwc_a2d_and_planner();
     std::puts("ALL SNAPMETAL M3 3D TESTS PASSED.");
     return 0;
 }

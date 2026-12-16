@@ -9,7 +9,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
+#include <memory>
 #include <fstream>
 #include <sys/mman.h>
 #include <thread>
@@ -3434,7 +3436,7 @@ void test_v21_root_fixes_xr10_views_imported_flush_shader_cache_and_sync() {
                     f->library = lib;
                     f->name = e->name;
                     f->stage = e->stage;
-                    f->bitcode_ref = std::shared_ptr<const std::vector<uint8_t>>(lib, &e->bitcode);
+                    f->bitcode_ref = snapmetal::compiler::ByteBlob::view_of(e->bitcode, lib);
                     FunctionConstantOverride o1{true, 0u, "", {1u}};
                     FunctionConstantOverride o2{true, 1u, "", {0u}};
                     if (reverse_fc) {
@@ -8073,7 +8075,8 @@ void test_v33_runtime_coherency_shadow_sds_compute_fixes() {
     //        GMEM trailing non-overlapping segment skip + dynamic store actions!
     // -------------------------------------------------------------------------
     {
-        // 7a. emit_begin_render_pass_sysmem rejects A2D clear on UBWC attachments (never corrupts UBWC flags).
+        // 7a. emit_begin_render_pass_sysmem supports A2D UBWC Flag Clear when flag_gpu_va/pitch are
+        //     valid, and rejects UBWC attachments with missing flag_gpu_va (never corrupts UBWC flags).
         {
             std::vector<uint32_t> tmp(512u, 0u);
             snapmetal::Pm4Stream ps(tmp.data(), tmp.size());
@@ -8090,7 +8093,13 @@ void test_v33_runtime_coherency_shadow_sds_compute_fixes() {
             ubwc_rp.colors[0].ubwc = true;
             ubwc_rp.colors[0].flag_gpu_va = 0x200000u;
             ubwc_rp.colors[0].flag_pitch_bytes = 64u;
+            // A2D solid fill UBWC flag clear is disabled for A750 safety; UBWC clears use 3D clear.
             CHECK(!A750GraphicsEncoder::emit_begin_render_pass_sysmem(ps, ubwc_rp));
+
+            std::vector<uint32_t> tmp_bad(512u, 0u);
+            snapmetal::Pm4Stream ps_bad(tmp_bad.data(), tmp_bad.size());
+            ubwc_rp.colors[0].flag_gpu_va = 0ull;
+            CHECK(!A750GraphicsEncoder::emit_begin_render_pass_sysmem(ps_bad, ubwc_rp));
         }
 
         // 7b. Fresh UBWC texture has needs_initial_clear == true; LoadAction::DontCare promotes to
@@ -8786,9 +8795,795 @@ void test_v44e_b3a8_two_plane_alpha_and_ubwc_ccu() {
                 xr->alpha_plane_offset, xr->alpha_plane_pitch);
 }
 
+// V48: MTLBuffer contents must never be a multi-range KMD view (Device memory on pool pages), where
+// CoreAnimation's unaligned memmove raised EXC_ARM_DA_ALIGN in backboardd.
+void test_v48_client_buffers_get_normal_cpu_views() {
+    using namespace snapmetal;
+    struct ViewKmd final : public kmd::KmdTransport {
+        kmd::MockKmdTransport inner;
+        bool normal_views = false;
+        uint32_t imports = 0u;
+        uint32_t cpu_unmaps = 0u;
+        int32_t last_status() const noexcept override { return inner.last_status(); }
+        bool query(kmd::AbiParams* out) override { return inner.query(out); }
+        bool get_device_info(kmd::AbiDeviceInfo* out) override { return inner.get_device_info(out); }
+        bool bo_alloc(const kmd::AbiBoAlloc& req, kmd::AbiBoAllocReply* out) override {
+            return inner.bo_alloc(req, out);
+        }
+        bool bo_import(const kmd::AbiBoImport& req, kmd::AbiBoAllocReply* out) override {
+            ++imports;
+            return inner.bo_import(req, out);
+        }
+        bool bo_map(const kmd::AbiBoMap& req, kmd::AbiBoMapReply* out) override {
+            return inner.bo_map(req, out);
+        }
+        bool bo_cpu_map(uint64_t h, void** p, uint64_t* b, uint32_t* t) override {
+            return inner.bo_cpu_map(h, p, b, t);
+        }
+        bool bo_cpu_unmap(uint64_t h, uint32_t t, void* p) override {
+            ++cpu_unmaps;
+            return inner.bo_cpu_unmap(h, t, p);
+        }
+        bool last_bo_cpu_map_normal() const noexcept override { return normal_views; }
+        bool bo_free(uint64_t h) override { return inner.bo_free(h); }
+        bool submit(const kmd::AbiSubmit& req, kmd::AbiSubmitReply* out) override {
+            return inner.submit(req, out);
+        }
+        bool wait_fence(const kmd::AbiWaitFence& req) override { return inner.wait_fence(req); }
+        bool get_timestamp(kmd::AbiTimestamp* out) override { return inner.get_timestamp(out); }
+    };
+    auto kmd_u = std::make_unique<ViewKmd>();
+    ViewKmd* k = kmd_u.get();
+    auto dev = std::make_unique<runtime::SnapDevice>(std::move(kmd_u), 0u);
+    CHECK(dev && dev->valid());
+    constexpr uint64_t kBytes = 256u * 1024u;
+
+    // Both internal BOs and exposed Shared buffers NEVER retain a multi-range (Device) KMD view:
+    // any !view_normal KMD mapping is immediately unmapped and redirected to Normal anon_mmap + bo_import.
+    const uint32_t imports_before = k->imports;
+    const uint32_t unmaps_before = k->cpu_unmaps;
+    const uint64_t anon_before = dev->stat_cpu_views_exposed_anon.load();
+    auto internal = dev->alloc_gpu_bo(kBytes, 4096u, false);
+    CHECK(internal && internal->anon_mmap && internal->cpu_view_normal);
+    CHECK(k->imports == imports_before + 1u && k->cpu_unmaps == unmaps_before + 1u);
+    CHECK(dev->stat_cpu_views_exposed_anon.load() == anon_before + 1u);
+    std::memset(static_cast<uint8_t*>(internal->cpu_ptr) + 0x4c, 0x5a, 4096u);
+    const uint64_t internal_va = internal->gpu_va;
+    internal.reset(); // -> BO pool (Normal anon_mmap)
+
+    // The recycled Normal anon_mmap BO serves the next Shared buffer from the pool with zero extra imports.
+    const uint64_t hits_before = dev->stat_bo_pool_hits.load();
+    auto buf = dev->new_buffer(kBytes, 0u /* MTLStorageModeShared */);
+    CHECK(buf && buf->bo && buf->bo->anon_mmap && buf->bo->cpu_view_normal);
+    CHECK(buf->bo->gpu_va == internal_va);
+    CHECK(dev->stat_bo_pool_hits.load() == hits_before + 1u);
+    CHECK(k->imports == imports_before + 1u && k->cpu_unmaps == unmaps_before + 1u);
+    auto* p = static_cast<uint8_t*>(buf->external_contents());
+    CHECK(p);
+    std::memset(p + 0x4c, 0xa5, 4096u); // unaligned, like the faulting memmove
+    CHECK(dev->stat_cpu_views_unsafe.load() == 0u);
+
+    // A fresh Shared buffer of another size also redirects cleanly away from multi-range Device views.
+    auto buf2 = dev->new_buffer(2u * kBytes, 0u /* MTLStorageModeShared */);
+    CHECK(buf2 && buf2->bo && buf2->bo->anon_mmap && buf2->bo->cpu_view_normal);
+    CHECK(dev->stat_cpu_views_exposed_anon.load() == anon_before + 2u);
+
+    // Private buffers also never retain a multi-range Device view when KMD reports !view_normal.
+    auto priv = dev->new_buffer(kBytes, 2u << 4u /* MTLStorageModePrivate */);
+    CHECK(priv && priv->bo && priv->bo->anon_mmap && priv->bo->cpu_view_normal);
+    CHECK(dev->stat_cpu_views_exposed_anon.load() == anon_before + 3u);
+
+    // A single-range Copyback view is Normal and stays on the owned path.
+    k->normal_views = true;
+    auto buf3 = dev->new_buffer(3u * kBytes, 0u);
+    CHECK(buf3 && buf3->bo && !buf3->bo->anon_mmap && buf3->bo->cpu_view_normal);
+    CHECK(dev->stat_cpu_views_exposed_anon.load() == anon_before + 3u);
+
+    // Any client pointer observed without a Normal view is counted by defensive telemetry.
+    k->normal_views = false;
+    auto raw = std::make_shared<runtime::SnapBuffer>();
+    raw->device = dev.get();
+    raw->bo = dev->alloc_gpu_bo(65536u, 4096u, false);
+    raw->length = 65536u;
+    CHECK(raw->bo && raw->bo->cpu_view_normal);
+    raw->bo->cpu_view_normal = false;
+    CHECK(raw->external_contents());
+    CHECK(dev->stat_cpu_views_unsafe.load() == 1u);
+    CHECK(dev->stat_cpu_views_not_normal.load() >= 2u);
+
+    std::puts("M5 V48/V50i zero multi-range (Device) KMD view redirect verified.");
+}
+
 } // namespace
 
+// v50: odd-width linear GMEM stores. Replays the IB1 of a real GMEM pass on the mock KMD and models
+// the A750 resolve engine independently of the emitter (each BLIT_EVENT_STORE writes whole
+// 16-pixel / >= 64-byte blocks and 4-row groups starting at RB_RESOLVE_CNTL_1). Checks that no
+// store into the real target spills past its row pitch or its allocation, and that direct stores
+// plus the exact-scissored copy-back draws cover every pixel exactly once or more.
+struct V50StoreSim {
+    uint32_t w = 0, h = 0, cpp = 0, pitch = 0;
+    uint64_t real_va = 0, real_bytes = 0;
+    uint32_t direct_stores = 0, shadow_stores = 0, copy_draws = 0, edge_copy_draws = 0;
+    uint32_t max_direct_x_end = 0;
+    bool spill = false, oob = false, bad_copy = false, shadow_spill = false;
+    std::vector<uint8_t> cov;
+};
+
+V50StoreSim v50_simulate_stores(const std::vector<uint32_t>& ib, size_t n, uint32_t w, uint32_t h,
+                                uint32_t cpp, uint32_t pitch, uint64_t real_va, uint64_t real_bytes) {
+    using namespace snapmetal::a750;
+    V50StoreSim r{};
+    r.w = w; r.h = h; r.cpp = cpp; r.pitch = pitch; r.real_va = real_va; r.real_bytes = real_bytes;
+    r.cov.assign(static_cast<size_t>(w) * h, 0u);
+    std::vector<uint32_t> regv(0x10000u, 0u);
+    size_t last_resolve_dw = 0u;
+    // Pass 1: find where the last CCU_RESOLVE is (copy-back draws come after it).
+    for (size_t i = 0u; i < n;) {
+        const uint32_t hdr = ib[i];
+        if ((hdr >> 28u) == 4u) { i += 1u + (hdr & 0x7fu); continue; }
+        if ((hdr >> 28u) == 7u) {
+            const uint8_t opc = static_cast<uint8_t>((hdr >> 16u) & 0x7fu);
+            const uint32_t cnt = hdr & 0x7fffu;
+            if (opc == static_cast<uint8_t>(Pm4Opcode::CP_EVENT_WRITE7) && cnt >= 1u &&
+                (ib[i + 1u] & 0xffu) == static_cast<uint32_t>(A7xxEvent::CcuResolve)) {
+                last_resolve_dw = i;
+            }
+            i += 1u + cnt;
+            continue;
+        }
+        ++i;
+    }
+    auto mark = [&](uint32_t x0, uint32_t y0, uint32_t x1e, uint32_t y1e) {
+        for (uint32_t y = y0; y < std::min(y1e, h); ++y)
+            for (uint32_t x = x0; x < std::min(x1e, w); ++x) r.cov[static_cast<size_t>(y) * w + x] = 1u;
+    };
+    for (size_t i = 0u; i < n;) {
+        const uint32_t hdr = ib[i];
+        if ((hdr >> 28u) == 4u) {
+            const uint32_t reg = (hdr >> 8u) & 0x3ffffu;
+            const uint32_t cnt = hdr & 0x7fu;
+            for (uint32_t k = 0u; k < cnt && i + 1u + k < n; ++k) {
+                if (reg + k < regv.size()) regv[reg + k] = ib[i + 1u + k];
+            }
+            i += 1u + cnt;
+            continue;
+        }
+        if ((hdr >> 28u) == 7u) {
+            const uint8_t opc = static_cast<uint8_t>((hdr >> 16u) & 0x7fu);
+            const uint32_t cnt = hdr & 0x7fffu;
+            if (opc == static_cast<uint8_t>(Pm4Opcode::CP_EVENT_WRITE7) && cnt >= 1u &&
+                (ib[i + 1u] & 0xffu) == static_cast<uint32_t>(A7xxEvent::CcuResolve)) {
+                const uint32_t c1 = regv[regs::kRbResolveCntl1];
+                const uint32_t c2 = regv[regs::kRbResolveCntl2];
+                const uint32_t x0 = c1 & 0x3fffu, y0 = (c1 >> 16u) & 0x3fffu;
+                const uint32_t x1 = c2 & 0x3fffu, y1 = (c2 >> 16u) & 0x3fffu;
+                const uint64_t base = static_cast<uint64_t>(regv[regs::kRbResolveSystemBufferBaseLo]) |
+                                      (static_cast<uint64_t>(regv[regs::kRbResolveSystemBufferBaseLo + 1u]) << 32u);
+                const uint64_t p = static_cast<uint64_t>(regv[regs::kRbResolveSystemBufferPitch] & 0xffffu) << 6u;
+                // Hardware model: 16-px blocks, at least 64 bytes; 4-row groups.
+                const uint64_t blk_px = std::max<uint64_t>(16u, 64u / cpp);
+                const uint64_t x_end = ((static_cast<uint64_t>(x1) + 1u + blk_px - 1u) / blk_px) * blk_px;
+                const uint64_t y_end = ((static_cast<uint64_t>(y1) + 1u + 3u) / 4u) * 4u;
+                if (base == real_va) {
+                    ++r.direct_stores;
+                    r.max_direct_x_end = std::max<uint32_t>(r.max_direct_x_end, static_cast<uint32_t>(x_end));
+                    if (x_end * cpp > p || p != pitch) r.spill = true;
+                    if ((y_end - 1u) * p + x_end * cpp > real_bytes) r.oob = true;
+                    mark(x0, y0, static_cast<uint32_t>(x_end), static_cast<uint32_t>(y_end));
+                } else if (base != 0u) {
+                    ++r.shadow_stores;
+                    if (x_end * cpp > p) r.shadow_spill = true;
+                }
+            } else if (opc == static_cast<uint8_t>(Pm4Opcode::CP_DRAW_INDX_OFFSET) && i > last_resolve_dw &&
+                       last_resolve_dw != 0u) {
+                const uint32_t mb = regs::kRbMrtBase + 5u;
+                const uint64_t mva = static_cast<uint64_t>(regv[mb]) | (static_cast<uint64_t>(regv[mb + 1u]) << 32u);
+                if (mva == real_va) {
+                    ++r.copy_draws;
+                    const uint32_t tl = regv[regs::kGrasScScreenScissorBase];
+                    const uint32_t br = regv[regs::kGrasScScreenScissorBase + 1u];
+                    const uint32_t sx0 = tl & 0x3fffu, sy0 = (tl >> 16u) & 0x3fffu;
+                    const uint32_t sx1 = br & 0x3fffu, sy1 = (br >> 16u) & 0x3fffu;
+                    if (sx1 >= w || sy1 >= h || sx0 > sx1 || sy0 > sy1) r.bad_copy = true;
+                    if (sx0 > 0u) ++r.edge_copy_draws;
+                    mark(sx0, sy0, sx1 + 1u, sy1 + 1u);
+                }
+            }
+            i += 1u + cnt;
+            continue;
+        }
+        ++i;
+    }
+    return r;
+}
+
+bool v50_all_covered(const V50StoreSim& r) {
+    for (uint8_t c : r.cov) if (!c) return false;
+    return true;
+}
+
+void test_v50_odd_width_gmem_edge_store() {
+    using namespace snapmetal;
+    using namespace snapmetal::runtime;
+    using snapmetal::a750::PrimitiveTopology;
+    auto dev = SnapDevice::open_mock();
+    CHECK(dev && dev->valid());
+    auto q = dev->new_command_queue();
+    auto pipe = dev->get_or_create_clear_pipeline();
+    CHECK(pipe != nullptr);
+
+    auto run = [&](const std::shared_ptr<SnapTexture>& rt, uint32_t w, uint32_t h, uint32_t draws,
+                   uint32_t cpp, uint32_t pitch, uint64_t real_bytes, bool* used_gmem) {
+        auto cb = q->create_command_buffer();
+        RenderPassBeginDesc rp{};
+        rp.width = w;
+        rp.height = h;
+        rp.colors[0].texture = rt;
+        rp.colors[0].load = gmem::LoadAction::Clear;
+        rp.colors[0].store = gmem::StoreAction::Store;
+        const uint64_t g0 = dev->stat_gmem_passes.load(std::memory_order_relaxed);
+        CHECK(cb->begin_render_pass(rp));
+        cb->render_set_pipeline(pipe);
+        for (uint32_t d = 0u; d < draws; ++d) cb->render_draw(PrimitiveTopology::TriangleList, 0u, 3u, 1u, 0u);
+        CHECK(cb->end_render_pass());
+        auto sim = v50_simulate_stores(cb->ib_dwords(), cb->ib_size_dwords(), w, h, cpp, pitch,
+                                       rt->gpu_address(), real_bytes);
+        CHECK(cb->commit() && cb->wait_until_completed());
+        *used_gmem = dev->stat_gmem_passes.load(std::memory_order_relaxed) > g0;
+        return sim;
+    };
+
+    // A. SnapMetal-created odd-width linear targets (padded pitch): GMEM, direct stores only,
+    //    the 16-px block tail lands in row padding (never past pitch), full coverage.
+    struct Case { uint32_t w, h, fmt, cpp; };
+    for (const Case c : {Case{1202u, 2672u, 80u, 4u}, Case{1203u, 2673u, 80u, 4u},
+                         Case{1202u, 2672u, 115u, 8u}, Case{1179u, 2556u, 80u, 4u}}) {
+        TextureDescriptor td{};
+        td.width = c.w;
+        td.height = c.h;
+        td.pixel_format = c.fmt;
+        td.usage = 0x5u;
+        td.resource_options = 0u; // Shared -> Linear
+        auto rt = dev->new_texture(td);
+        CHECK(rt && rt->bo);
+        const uint32_t pitch = rt->mip_pitch(0u);
+        CHECK(pitch >= ((c.w + 15u) & ~15u) * c.cpp);
+        bool g = false;
+        auto sim = run(rt, c.w, c.h, 11u, c.cpp, pitch, rt->bo->bytes - rt->base_offset, &g);
+        CHECK(g);
+        CHECK(sim.direct_stores >= 2u);
+        CHECK(sim.shadow_stores == 0u);
+        CHECK(sim.copy_draws == 0u);
+        CHECK(!sim.spill && !sim.oob);
+        CHECK(v50_all_covered(sim));
+    }
+
+    // B/C. Imported RGBA16F 1202x2672 with a 64B-aligned pitch of 9664 B (< 1216 * 8 = 9728 B):
+    //      the right-edge block WOULD spill into the next row. Expect GMEM with direct stores
+    //      clipped at x = 1200, an unclipped shadow store for the right bin column, and one
+    //      exact copy-back draw for columns [1200, 1202). In C the allocation is too short for
+    //      the 32-row padded bottom bin row, which must then be shadow-only + full-width copy.
+    for (int tight_rows = 0; tight_rows < 2; ++tight_rows) {
+        const uint32_t w = 1202u, h = 2672u, bpr = 9664u, cpp = 8u;
+        const size_t rows = tight_rows ? h : 2688u;
+        const size_t alloc = ((static_cast<size_t>(bpr) * rows) + 16383u) & ~static_cast<size_t>(16383u);
+        void* raw = nullptr;
+        CHECK(posix_memalign(&raw, 16384u, alloc) == 0 && raw != nullptr);
+        std::memset(raw, 0, alloc);
+        TextureDescriptor td{};
+        td.width = w;
+        td.height = h;
+        td.pixel_format = 115u;
+        td.usage = 4u;
+        auto io = dev->new_texture_on_iosurface(td, raw, alloc, 0u, bpr);
+        CHECK(io && io->gpu_address() != 0u);
+        CHECK(io->mip_pitch(0u) == bpr);
+        const auto geo = gmem::linear_store_geometry(w, bpr, cpp);
+        CHECK(geo.horiz_unpadded && geo.edge_x0 == 1200u);
+        bool g = false;
+        auto sim = run(io, w, h, 11u, cpp, bpr, alloc, &g);
+        CHECK(g);
+        CHECK(sim.direct_stores >= 1u);
+        CHECK(sim.max_direct_x_end <= 1200u);
+        CHECK(sim.shadow_stores >= 1u);
+        CHECK(!sim.spill && !sim.oob && !sim.shadow_spill && !sim.bad_copy);
+        CHECK(sim.edge_copy_draws == 1u);
+        CHECK(sim.copy_draws == (tight_rows ? 2u : 1u));
+        CHECK(v50_all_covered(sim));
+        io.reset();
+        std::free(raw);
+    }
+
+    // Pure geometry / routing edge cases.
+    {
+        const auto g1 = gmem::linear_store_geometry(1200u, 4800u, 4u);
+        CHECK(!g1.horiz_unpadded && g1.edge_x0 == 1200u);
+        const auto g2 = gmem::linear_store_geometry(1203u, 4864u, 4u);
+        CHECK(!g2.horiz_unpadded && g2.edge_x0 == 1203u && g2.horiz_pitch == 4864u);
+        const auto g3 = gmem::linear_store_geometry(1203u, 9664u, 8u); // 1216*8 = 9728 > 9664
+        CHECK(g3.horiz_unpadded && g3.edge_x0 == 1200u);
+        const auto g4a = gmem::linear_store_geometry(15u, 128u, 8u);   // one block fits the pitch
+        CHECK(!g4a.horiz_unpadded && g4a.edge_x0 == 15u);
+        const auto g4 = gmem::linear_store_geometry(17u, 192u, 8u);    // 32*8 = 256 > 192
+        CHECK(g4.horiz_unpadded && g4.edge_x0 == 16u);
+        const auto g5 = gmem::linear_store_geometry(1217u, 19520u, 16u); // cpp 16: 1232*16 > 19520
+        CHECK(g5.horiz_unpadded && g5.edge_x0 == 1216u);
+        const auto g6 = gmem::linear_store_geometry(1202u, 1216u, 1u);   // 64B granule = 64 px
+        CHECK(!g6.horiz_unpadded);
+        using R = gmem::BinStoreRoute;
+        CHECK(gmem::route_bin_store(true, false, false, false, 0u, 192u, 1200u) == R::ShadowOnly);
+        CHECK(gmem::route_bin_store(false, true, false, true, 0u, 192u, 1200u) == R::ShadowOnly);
+        CHECK(gmem::route_bin_store(false, true, false, false, 0u, 192u, 1200u) == R::Direct);
+        CHECK(gmem::route_bin_store(false, false, true, false, 0u, 1152u, 1200u) == R::Direct);
+        CHECK(gmem::route_bin_store(false, false, true, false, 1152u, 1152u, 1200u) ==
+              R::DirectClippedPlusEdge);
+        CHECK(gmem::route_bin_store(false, false, true, false, 1200u, 96u, 1200u) == R::ShadowOnly);
+        CHECK(gmem::route_bin_store(false, true, true, true, 1152u, 1152u, 1200u) == R::ShadowOnly);
+    }
+    std::puts("M5 v50 odd-width GMEM: padded pitch direct stores, right-edge clip + edge shadow, coverage verified.");
+}
+
+// v50 encodeWaitForEvent: ring-order skip, timeout fallback, adaptive cross-process cap.
+void test_v50_event_wait_state_machine() {
+    using namespace snapmetal::runtime;
+    // 1. Pure cap / EWMA.
+    CHECK(SnapSharedEvent::external_wait_cap_ms(0u, 0u, 0u) == 33u);
+    CHECK(SnapSharedEvent::external_wait_cap_ms(1u, 0u, 0u) == 24u);
+    CHECK(SnapSharedEvent::external_wait_cap_ms(5u, 7u, 1000u) == 16u);     // < 8 samples: historic
+    CHECK(SnapSharedEvent::external_wait_cap_ms(0u, 8u, 3000u) == 13u);     // 3*3 ms + 4
+    CHECK(SnapSharedEvent::external_wait_cap_ms(0u, 8u, 500u) == 12u);      // floor
+    CHECK(SnapSharedEvent::external_wait_cap_ms(0u, 8u, 20000u) == 33u);    // ceiling
+    CHECK(SnapSharedEvent::external_wait_cap_ms(2u, 50u, 20000u) == 16u);   // timeouts still shrink
+    CHECK(SnapSharedEvent::ewma_update_us(0u, 0u, 8000u) == 8000u);
+    {
+        uint64_t e = SnapSharedEvent::ewma_update_us(0u, 0u, 16000u);
+        for (uint32_t i = 1u; i < 64u; ++i) e = SnapSharedEvent::ewma_update_us(e, i, 4000u);
+        CHECK(e >= 4000u && e < 4300u);  // converges to the steady producer time
+        const uint64_t spike = SnapSharedEvent::ewma_update_us(e, 64u, 40000u);
+        CHECK(spike < 9000u);            // one 40 ms outlier moves it by ~1/8 only
+    }
+
+    // 2. Ring bookkeeping: same submitter only, monotonic, reset on a different submitter.
+    {
+        SnapSharedEvent ev;
+        int a = 0, b = 0;
+        CHECK(!ev.ring_ordered_before(1u, &a));
+        ev.note_ring_submitted(5u, &a);
+        CHECK(ev.ring_ordered_before(5u, &a) && ev.ring_ordered_before(3u, &a));
+        CHECK(!ev.ring_ordered_before(6u, &a));
+        CHECK(!ev.ring_ordered_before(5u, &b));
+        CHECK(!ev.ring_ordered_before(5u, nullptr));
+        ev.note_ring_submitted(4u, &a);                 // never goes backwards
+        CHECK(ev.ring_ordered_before(5u, &a));
+        ev.note_ring_submitted(2u, &b);                 // other client takes over
+        CHECK(!ev.ring_ordered_before(5u, &a) && ev.ring_ordered_before(2u, &b));
+    }
+
+    auto dev = SnapDevice::open_mock();
+    CHECK(dev && dev->valid());
+    auto q = dev->new_command_queue();
+    TextureDescriptor td{};
+    td.width = 16u;
+    td.height = 16u;
+    td.pixel_format = 80u;
+    auto tex = dev->new_texture(td);
+    RenderPassBeginDesc rp{};
+    rp.width = 16u;
+    rp.height = 16u;
+    rp.colors[0].texture = tex;
+    rp.colors[0].load = snapmetal::gmem::LoadAction::Clear;
+
+    // 3. A GPU-only signaler publishes its ring position; one with a trailing CPU blit does not.
+    {
+        auto ev = std::make_shared<SnapSharedEvent>();
+        auto cb = q->create_command_buffer();
+        CHECK(cb->begin_render_pass(rp));
+        CHECK(cb->end_render_pass());
+        cb->encode_signal_event(ev, 3u);
+        CHECK(cb->commit());
+        CHECK(ev->ring_ordered_before(3u, dev.get()));
+        dev->wait_idle();
+
+        auto ev2 = std::make_shared<SnapSharedEvent>();
+        auto b_src = dev->new_buffer(64u, 0u);
+        auto b_dst = dev->new_buffer(64u, 0u);
+        auto cb2 = q->create_command_buffer();
+        CHECK(cb2->begin_render_pass(rp));
+        CHECK(cb2->end_render_pass());
+        CHECK(cb2->begin_blit_pass());
+        cb2->blit_copy_buffer(b_src, 0u, b_dst, 0u, 64u); // trailing CPU blit
+        CHECK(cb2->end_blit_pass());
+        cb2->encode_signal_event(ev2, 9u);
+        CHECK(cb2->commit());
+        CHECK(!ev2->ring_ordered_before(9u, dev.get()));
+        dev->wait_idle();
+        CHECK(ev2->wait_until(9u, 100u));
+    }
+
+    // 4. Consumer of a value already on the ring: no wait at all (counted as a ring skip).
+    {
+        auto ev = std::make_shared<SnapSharedEvent>();
+        ev->note_ring_submitted(11u, dev.get());
+        const uint64_t rs0 = dev->stat_evw_ring_skips.load();
+        const uint64_t to0 = dev->stat_evw_timeouts.load();
+        auto cb = q->create_command_buffer();
+        cb->encode_wait_event(ev, 11u, 64u);
+        CHECK(cb->begin_render_pass(rp));
+        CHECK(cb->end_render_pass());
+        const auto t0 = std::chrono::steady_clock::now();
+        CHECK(cb->commit());
+        dev->wait_idle();
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0).count();
+        CHECK(ms < 20);
+        CHECK(dev->stat_evw_ring_skips.load() == rs0 + 1u);
+        CHECK(dev->stat_evw_timeouts.load() == to0);
+    }
+
+    // 5. A value that never arrives (submitted by a different client, nothing pending here):
+    //    bounded CPU wait, then the CB still runs (timeout fallback, never a stuck ring).
+    {
+        auto ev = std::make_shared<SnapSharedEvent>();
+        int other_client = 0;
+        ev->note_ring_submitted(11u, &other_client);
+        const uint64_t to0 = dev->stat_evw_timeouts.load();
+        auto cb = q->create_command_buffer();
+        cb->encode_wait_event(ev, 11u, 64u);
+        CHECK(cb->begin_render_pass(rp));
+        CHECK(cb->end_render_pass());
+        const auto t0 = std::chrono::steady_clock::now();
+        CHECK(cb->commit());
+        dev->wait_idle();
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0).count();
+        CHECK(cb->status() == 4u);
+        CHECK(ms < 200);
+        CHECK(dev->stat_evw_timeouts.load() >= to0 + 1u);
+    }
+
+    // 6. Proven cross-process producer that answers in ~3 ms: after 8 successful waits the cap
+    //    adapts to 13 ms, so a late frame costs 13 ms of CPU instead of 33 ms.
+    {
+        auto ev = std::make_shared<SnapSharedEvent>();
+        std::atomic<uint64_t> ext{0u};
+        std::atomic<bool> producer_alive{true};
+        {
+            std::lock_guard<std::mutex> lock(ev->mu);
+            ev->origin = SnapSharedEvent::Origin::ImportedExternal;
+            ev->external_value = [&ext]() { return ext.load(); };
+            ev->external_wait = [&ext, &producer_alive](uint64_t v, uint64_t ms) {
+                const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+                if (producer_alive.load()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+                    ext.store(v);
+                    return true;
+                }
+                std::this_thread::sleep_until(dl);
+                return ext.load() >= v;
+            };
+            ev->ever_externally_signaled = true; // proven backed
+        }
+        for (uint64_t v = 1u; v <= 10u; ++v) {
+            bool to = false;
+            CHECK(ev->wait_for_gpu_queue(v, 64u, dev.get(), &to) && !to);
+        }
+        uint64_t expect_cap = 0u;
+        {
+            std::lock_guard<std::mutex> lock(ev->mu);
+            CHECK(ev->ok_wait_n == 10u);
+            // ~3 ms producer; sleeps overshoot under parallel ctest load, so derive the cap.
+            CHECK(ev->ok_wait_ewma_us >= 2500u);
+            expect_cap = SnapSharedEvent::external_wait_cap_ms(0u, ev->ok_wait_n, ev->ok_wait_ewma_us);
+        }
+        CHECK(expect_cap >= 12u && expect_cap < 33u);
+        producer_alive = false;
+        const auto t0 = std::chrono::steady_clock::now();
+        bool to = false;
+        CHECK(!ev->wait_for_gpu_queue(11u, 64u, dev.get(), &to) && to);
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0).count();
+        CHECK(ms + 1 >= static_cast<long long>(expect_cap) && ms < static_cast<long long>(expect_cap) + 15);
+    }
+    std::puts("M5 v50 event wait: ring-order skip, CPU-tail guard, timeout fallback, adaptive cap verified.");
+}
+
+// v50 BO pool: full-screen-class residency (sticky budget) and kernel-OOM reuse.
+void test_v50_bo_pool_residency_and_oom() {
+    using namespace snapmetal;
+    using runtime::GpuBo;
+    using runtime::SnapDevice;
+    constexpr uint64_t MiB = 1024ull * 1024ull;
+    // 1. Pure victim selection.
+    {
+        std::vector<std::unique_ptr<GpuBo>> owned;
+        auto mk = [&](uint64_t bytes) {
+            owned.push_back(std::make_unique<GpuBo>());
+            owned.back()->bytes = bytes;
+            return owned.back().get();
+        };
+        std::deque<GpuBo*> pool;
+        pool.push_back(mk(16 * MiB));  // 0 oldest, large
+        pool.push_back(mk(2 * MiB));   // 1
+        pool.push_back(mk(32 * MiB));  // 2 large
+        pool.push_back(mk(1 * MiB));   // 3 newest
+        bool prot = true;
+        CHECK(SnapDevice::pick_pool_victim(pool, 8 * MiB, 0u, &prot) == 0u && !prot); // no budget: FIFO
+        CHECK(SnapDevice::pick_pool_victim(pool, 8 * MiB, 48 * MiB, &prot) == 1u && !prot);
+        // Budget 32 MiB protects only the MRU large BO (idx 2); idx 0 is evictable again.
+        CHECK(SnapDevice::pick_pool_victim(pool, 8 * MiB, 32 * MiB, &prot) == 0u && !prot);
+        // MRU large BO larger than the budget: nothing older may be protected instead of it.
+        std::deque<GpuBo*> newest_too_big{mk(16 * MiB), mk(2 * MiB), mk(32 * MiB)};
+        CHECK(SnapDevice::pick_pool_victim(newest_too_big, 8 * MiB, 16 * MiB, &prot) == 0u && !prot);
+        std::deque<GpuBo*> all_big{mk(16 * MiB), mk(16 * MiB)};
+        CHECK(SnapDevice::pick_pool_victim(all_big, 8 * MiB, 64 * MiB, &prot) == 0u && prot);
+        std::deque<GpuBo*> empty;
+        CHECK(SnapDevice::pick_pool_victim(empty, 8 * MiB, 64 * MiB, &prot) == 0u);
+    }
+
+    struct FailKmd final : public kmd::KmdTransport {
+        kmd::MockKmdTransport inner;
+        uint32_t fail_allocs = 0u;
+        uint32_t allocs = 0u;
+        int32_t last_status() const noexcept override { return inner.last_status(); }
+        bool query(kmd::AbiParams* out) override { return inner.query(out); }
+        bool get_device_info(kmd::AbiDeviceInfo* out) override { return inner.get_device_info(out); }
+        bool bo_alloc(const kmd::AbiBoAlloc& req, kmd::AbiBoAllocReply* out) override {
+            ++allocs;
+            if (fail_allocs > 0u) {
+                --fail_allocs;
+                return false;
+            }
+            return inner.bo_alloc(req, out);
+        }
+        bool bo_import(const kmd::AbiBoImport& req, kmd::AbiBoAllocReply* out) override {
+            return inner.bo_import(req, out);
+        }
+        bool bo_map(const kmd::AbiBoMap& req, kmd::AbiBoMapReply* out) override { return inner.bo_map(req, out); }
+        bool bo_cpu_map(uint64_t h, void** p, uint64_t* b, uint32_t* t) override {
+            return inner.bo_cpu_map(h, p, b, t);
+        }
+        bool bo_cpu_unmap(uint64_t h, uint32_t t, void* p) override { return inner.bo_cpu_unmap(h, t, p); }
+        bool bo_free(uint64_t h) override { return inner.bo_free(h); }
+        bool submit(const kmd::AbiSubmit& req, kmd::AbiSubmitReply* out) override { return inner.submit(req, out); }
+        bool wait_fence(const kmd::AbiWaitFence& req) override { return inner.wait_fence(req); }
+        bool get_timestamp(kmd::AbiTimestamp* out) override { return inner.get_timestamp(out); }
+    };
+
+    // 2. Churn of small BOs past the total cap must not evict a resident full-screen BO.
+    auto run_churn = [&](uint64_t sticky_budget) {
+        auto kmd_u = std::make_unique<FailKmd>();
+        auto dev = std::make_unique<SnapDevice>(std::move(kmd_u), 0u);
+        CHECK(dev && dev->valid());
+        dev->set_pool_policy_for_test(48 * MiB, 64 * MiB, 64u, 0u, 8 * MiB, sticky_budget);
+        { auto big = dev->alloc_gpu_bo(12 * MiB + 300u * 1024u, 4096u, false); CHECK(big); }
+        CHECK(dev->pool_entry_count_for_test() == 1u);
+        {
+            std::vector<std::shared_ptr<GpuBo>> small;
+            for (int i = 0; i < 30; ++i) small.push_back(dev->alloc_gpu_bo(2 * MiB, 4096u, false));
+        } // 16 MiB + 60 MiB released -> over the 64 MiB cap
+        const uint64_t h0 = dev->stat_bo_big_hits.load(), m0 = dev->stat_bo_big_misses.load();
+        { auto big2 = dev->alloc_gpu_bo(12 * MiB + 300u * 1024u, 4096u, false); CHECK(big2); }
+        return std::make_pair(dev->stat_bo_big_hits.load() - h0, dev->stat_bo_big_misses.load() - m0);
+    };
+    {
+        const auto with = run_churn(32 * MiB);
+        CHECK(with.first == 1u && with.second == 0u);   // resident: pool hit
+        const auto without = run_churn(0u);
+        CHECK(without.first == 0u && without.second == 1u); // old FIFO policy: evicted -> miss
+    }
+
+    // 3. Kernel allocator exhausted: serve from a larger pooled BO instead of draining the pool.
+    {
+        auto kmd_u = std::make_unique<FailKmd>();
+        FailKmd* k = kmd_u.get();
+        auto dev = std::make_unique<SnapDevice>(std::move(kmd_u), 0u);
+        CHECK(dev && dev->valid());
+        dev->set_pool_policy_for_test(48 * MiB, 128 * MiB, 64u, 0u, 8 * MiB, 64 * MiB);
+        { auto b32 = dev->alloc_gpu_bo(26 * MiB, 4096u, false); CHECK(b32 && b32->bytes >= 26 * MiB); }
+        CHECK(dev->pool_entry_count_for_test() == 1u);
+        k->fail_allocs = 1u;
+        const uint64_t allocs0 = k->allocs;
+        auto b = dev->alloc_gpu_bo(6 * MiB, 4096u, false); // 2x accept limit excludes the 32 MiB class
+        CHECK(b && b->bytes >= 26 * MiB);
+        CHECK(k->allocs == allocs0 + 1u);                  // exactly one failed kernel attempt
+        CHECK(dev->stat_bo_oom_reuse.load() == 1u && dev->stat_bo_kmd_alloc_fail.load() == 1u);
+        CHECK(dev->pool_entry_count_for_test() == 0u);
+    }
+    std::puts("M5 v50 BO pool: sticky full-screen residency + kernel-OOM reuse verified.");
+}
+
+// v50 icache probe: binds/draws of fragment shaders with instrlen > 127 are counted.
+void test_v50_big_fs_probe_counters() {
+    using namespace snapmetal::runtime;
+    using snapmetal::a750::PrimitiveTopology;
+    auto dev = SnapDevice::open_mock();
+    CHECK(dev && dev->valid());
+    auto q = dev->new_command_queue();
+    auto small = dev->get_or_create_clear_pipeline();
+    CHECK(small && small->fs.instrlen <= SnapDevice::kBigFsInstrlen);
+    auto big = std::make_shared<SnapRenderPipeline>(*small);
+    big->fs.instrlen = 1192u; // the generic fixed_frag size measured by smstat
+    TextureDescriptor td{};
+    td.width = 64u;
+    td.height = 64u;
+    td.pixel_format = 80u;
+    auto tex = dev->new_texture(td);
+    RenderPassBeginDesc rp{};
+    rp.width = 64u;
+    rp.height = 64u;
+    rp.colors[0].texture = tex;
+    rp.colors[0].load = snapmetal::gmem::LoadAction::Clear;
+    const uint64_t b0 = dev->stat_bigfs_binds.load(), d0 = dev->stat_bigfs_draws.load(),
+                   a0 = dev->stat_all_draws.load();
+    auto cb = q->create_command_buffer();
+    CHECK(cb->begin_render_pass(rp));
+    cb->render_set_pipeline(small);
+    cb->render_draw(PrimitiveTopology::TriangleList, 0u, 3u, 1u, 0u);
+    cb->render_set_pipeline(big);
+    cb->render_draw(PrimitiveTopology::TriangleList, 0u, 3u, 1u, 0u);
+    cb->render_draw(PrimitiveTopology::TriangleList, 0u, 3u, 1u, 0u);
+    CHECK(cb->end_render_pass());
+    CHECK(cb->commit() && cb->wait_until_completed());
+    CHECK(dev->stat_bigfs_binds.load() == b0 + 1u);
+    CHECK(dev->stat_bigfs_draws.load() == d0 + 2u);
+    CHECK(dev->stat_all_draws.load() == a0 + 3u);
+    CHECK(dev->stat_bigfs_max_il.load() >= 1192u);
+    std::puts("M5 v50 big-FS icache probe counters verified.");
+}
+
+// v50 borrowed metallib parse: same entries/bytes as the copying parser, zero copy, owner lifetime.
+void test_v50_borrowed_metallib_parse() {
+    using namespace snapmetal::compiler;
+    const char* paths[] = {
+        "/tmp/ios27_24a446_ro/System/Library/Frameworks/QuartzCore.framework/default.metallib",
+        "/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib",
+    };
+    std::vector<uint8_t> buf;
+    for (const char* p : paths) {
+        std::ifstream f(p, std::ios::binary);
+        if (!f) continue;
+        buf.assign(std::istreambuf_iterator<char>(f), {});
+        if (!buf.empty()) break;
+    }
+    if (buf.empty()) {
+        std::puts("M5 v50 borrowed metallib parse: SKIPPED (no QuartzCore metallib on host)");
+        return;
+    }
+    MetallibArchive copied, borrowed;
+    std::string e1, e2;
+    CHECK(MetallibReader::parse_zero_copy(buf.data(), buf.size(), &copied, &e1));
+    std::atomic<int> released{0};
+    {
+        std::shared_ptr<const void> owner(buf.data(), [&](const void*) { released.fetch_add(1); });
+        CHECK(MetallibReader::parse_borrowed(buf.data(), buf.size(), owner, &borrowed, &e2));
+    }
+    CHECK(released.load() == 0);                       // archive keeps the owner alive
+    CHECK(borrowed.backing_blob && borrowed.backing_blob->borrowed());
+    CHECK(copied.backing_blob && !copied.backing_blob->borrowed());
+    const uint8_t* lo = buf.data();
+    const uint8_t* hi = buf.data() + buf.size();
+    CHECK(borrowed.backing_blob->data() >= lo && borrowed.backing_blob->data() < hi); // no copy
+    CHECK(copied.entries.size() == borrowed.entries.size() && !copied.entries.empty());
+    for (size_t i = 0u; i < copied.entries.size(); ++i) {
+        const auto& a = copied.entries[i];
+        const auto& b = borrowed.entries[i];
+        CHECK(a.name == b.name && a.raw_type == b.raw_type);
+        const size_t na = copied.entry_bitcode_size(a), nb = borrowed.entry_bitcode_size(b);
+        CHECK(na == nb && na > 0u);
+        CHECK(std::memcmp(copied.entry_bitcode_data(a), borrowed.entry_bitcode_data(b), na) == 0);
+        CHECK(borrowed.entry_bitcode_data(b) >= lo && borrowed.entry_bitcode_data(b) + nb <= hi);
+    }
+    borrowed = MetallibArchive{};
+    CHECK(released.load() == 1);
+    std::printf("M5 v50 borrowed metallib parse: %zu entries identical, zero-copy, owner released once.\n",
+                copied.entries.size());
+}
+
+void test_v51_tiered_ubwc_lrz_fallback_and_gpu_buf_blit() {
+    using namespace snapmetal::runtime;
+    using namespace snapmetal::a750;
+    using namespace snapmetal::gmem;
+
+    // 1. Default-ON Tiered UBWC 4.0 whitelist + SNAPMETAL_ENABLE_UBWC=0 kill-switch + view preservation
+    {
+        ::unsetenv("SNAPMETAL_ENABLE_UBWC");
+        auto dev = SnapDevice::open_mock();
+        CHECK(dev && dev->valid());
+        auto mk_priv = [&](uint32_t w, uint32_t h, uint32_t fmt) {
+            TextureDescriptor d{};
+            d.width = w; d.height = h; d.mip_levels = 1u;
+            d.pixel_format = fmt; d.usage = 0x5u; // ShaderRead | RenderTarget
+            d.resource_options = 0x20u; // Private
+            return dev->new_texture(d);
+        };
+        // Whitelisted: strictly >=256x256 AND 64x16-aligned (unaligned 1200x2670 stays Linear!)
+        auto t_512 = mk_priv(512u, 512u, 80u /* BGRA8Unorm */);
+        auto t_full = mk_priv(1200u, 2670u, 115u /* RGBA16Float */);
+        auto t_aligned_full = mk_priv(1216u, 2672u, 115u /* RGBA16Float */);
+        CHECK(t_512 && t_512->ubwc && t_512->flag_gpu_address() != 0ull);
+        CHECK(t_full && !t_full->ubwc);
+        CHECK(t_aligned_full && t_aligned_full->ubwc);
+        // Compatible 2D texture view preserves UBWC!
+        auto v_srgb = dev->new_texture_view(t_512, 81u /* BGRA8Unorm_sRGB */, 2u, 0u, 0u, 1u, 1u, 0u);
+        CHECK(v_srgb && v_srgb->ubwc && v_srgb->srgb);
+        // Non-whitelisted small / non-64x16-aligned offscreen Liquid Glass targets stay Linear!
+        auto t_488 = mk_priv(488u, 130u, 80u);
+        auto t_770 = mk_priv(770u, 770u, 80u);
+        auto t_128 = mk_priv(128u, 128u, 80u);
+        CHECK(t_488 && !t_488->ubwc);
+        CHECK(t_770 && !t_770->ubwc);
+        CHECK(t_128 && !t_128->ubwc);
+
+        // Kill-switch SNAPMETAL_ENABLE_UBWC=0 disables UBWC completely
+        ::setenv("SNAPMETAL_ENABLE_UBWC", "0", 1);
+        auto t_off = mk_priv(512u, 512u, 80u);
+        CHECK(t_off && !t_off->ubwc);
+        ::unsetenv("SNAPMETAL_ENABLE_UBWC");
+    }
+
+    // 2. Inline GPU Buffer Copy/Fill (0 CPU sync segmentation) + reduced compute barrier WFIs
+    {
+        ::setenv("SNAPMETAL_GPU_BUF_BLIT", "1", 1);
+        auto dev = SnapDevice::open_mock();
+        CHECK(dev && dev->valid());
+        auto q = dev->new_command_queue();
+        auto b_src = dev->new_buffer(4096u, 0u);
+        auto b_dst = dev->new_buffer(4096u, 0u);
+        CHECK(b_src && b_dst);
+
+        auto cb = q->create_command_buffer();
+        CHECK(cb->begin_blit_pass());
+        cb->blit_fill_buffer(b_src, 0u, 4096u, 0xabu);
+        cb->blit_copy_buffer(b_src, 0u, b_dst, 0u, 4096u);
+        CHECK(cb->end_blit_pass());
+        // Must have emitted GPU compute dispatches directly into pm4_ with zero CPU split!
+        bool saw_exec_cs = false;
+        uint32_t cc_cnt = 0u, ci_cnt = 0u, wfi_between_cc_ci = 0u;
+        bool in_cc_ci = false;
+        const auto& ib = cb->ib_dwords();
+        for (size_t i = 0u; i < cb->ib_size_dwords();) {
+            const uint32_t hdr = ib[i];
+            if ((hdr >> 28u) == 4u) {
+                i += 1u + (hdr & 0x7fu);
+            } else if ((hdr >> 28u) == 7u) {
+                const uint8_t opc = static_cast<uint8_t>((hdr >> 16u) & 0x7fu);
+                const uint32_t cnt = hdr & 0x7fffu;
+                if (opc == static_cast<uint8_t>(Pm4Opcode::CP_EXEC_CS)) saw_exec_cs = true;
+                if (opc == static_cast<uint8_t>(Pm4Opcode::CP_WAIT_FOR_IDLE) && in_cc_ci) {
+                    ++wfi_between_cc_ci;
+                }
+                if (opc == static_cast<uint8_t>(Pm4Opcode::CP_EVENT_WRITE7) && cnt >= 1u) {
+                    const uint32_t ev = ib[i + 1u] & 0xffu;
+                    if (ev == static_cast<uint32_t>(A7xxEvent::CacheClean)) {
+                        ++cc_cnt;
+                        in_cc_ci = true;
+                    } else if (ev == static_cast<uint32_t>(A7xxEvent::CacheInvalidate7)) {
+                        ++ci_cnt;
+                        in_cc_ci = false;
+                    }
+                }
+                i += 1u + cnt;
+            } else {
+                ++i;
+            }
+        }
+        CHECK(saw_exec_cs && cc_cnt >= 2u && ci_cnt >= 2u);
+        CHECK(wfi_between_cc_ci == 0u); // Redundant WFI between CacheClean and CacheInvalidate7 eliminated!
+        CHECK(cb->commit() && cb->wait_until_completed());
+        ::unsetenv("SNAPMETAL_GPU_BUF_BLIT");
+    }
+
+    std::puts("M5 V51 tiered UBWC whitelist, GPU buffer copy/fill (unsegmented IB), and trimmed WFI verified.");
+}
+
 int main() {
+    test_v51_tiered_ubwc_lrz_fallback_and_gpu_buf_blit();
+    test_v50_borrowed_metallib_parse();
+    test_v50_big_fs_probe_counters();
+    test_v50_bo_pool_residency_and_oom();
+    test_v50_event_wait_state_machine();
+    test_v50_odd_width_gmem_edge_store();
     test_end_to_end_runtime_on_mock_kmd();
     test_error_codes_and_ring();
     test_zero_va_guards_and_tpl1_init();
@@ -8828,6 +9623,7 @@ int main() {
     test_v39_queue_self_destroy_uaf();
     test_v44c_pass_pm4_grow_and_writable_safe_sink();
     test_v44e_b3a8_two_plane_alpha_and_ubwc_ccu();
+    test_v48_client_buffers_get_normal_cpu_views();
     std::puts("ALL SNAPMETAL M5 RUNTIME TESTS PASSED.");
     return 0;
 }

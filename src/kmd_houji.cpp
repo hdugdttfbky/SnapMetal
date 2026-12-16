@@ -687,10 +687,27 @@ const IoKitApi& iokit_api() {
 
 inline constexpr uint32_t kSnapIoMapAnywhere = 0x00000001u;
 // XNU IOKit cache modes (IOMapTypes.h): 0x100=Inhibit (Device-nGnRnE), 0x200=WriteThru,
-// 0x300=Copyback (Normal WB), 0x400=WriteCombine (Device-GRE — faults on ARM64 DC ZVA!),
-// 0x500=CopybackInner.
+// 0x300=Copyback (Normal WB), 0x400=WriteCombine (Normal-NC in this MAIR), 0x500=CopybackInner.
 inline constexpr uint32_t kSnapIoMapCopybackCache = 0x00000300u;
-inline thread_local bool g_last_iokit_cpu_map_was_wb = true;
+inline constexpr uint32_t kSnapIoMapCacheMask = 0x00000700u;
+inline thread_local bool g_last_cpu_map_normal = true;
+
+// A physically contiguous device-pager object (one-range view) is block-mapped with the object's WIMG,
+// i.e. the cache mode asked for, and vm_map_region_walk() reports it as SM_EMPTY. A multi-range view
+// faults page by page through pmap_cache_attributes(): VM_WIMG_IO for pool pages XNU does not manage.
+bool cpu_view_single_range(mach_vm_address_t address, mach_vm_size_t length) noexcept {
+    vm_address_t region = static_cast<vm_address_t>(address);
+    vm_size_t size = 0;
+    natural_t depth = 0;
+    vm_region_submap_short_info_data_64_t info{};
+    mach_msg_type_number_t count = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
+    if (vm_region_recurse_64(mach_task_self(), &region, &size, &depth,
+                             reinterpret_cast<vm_region_recurse_info_t>(&info), &count) != KERN_SUCCESS) {
+        return false;
+    }
+    return !info.is_submap && info.share_mode == SM_EMPTY && region <= address &&
+           address + length <= static_cast<mach_vm_address_t>(region) + size;
+}
 inline constexpr kern_return_t kSnapIoReturnNotOpen = static_cast<kern_return_t>(0xe00002cdu);
 inline constexpr kern_return_t kSnapIoReturnNotPermitted = static_cast<kern_return_t>(0xe00002e2u);
 inline constexpr kern_return_t kSnapIoReturnUnsupported = static_cast<kern_return_t>(0xe00002c7u);
@@ -719,11 +736,11 @@ public:
                     uint32_t* out_token) override;
     bool bo_cpu_unmap(uint64_t handle, uint32_t token, void* ptr) override;
     [[nodiscard]] bool bo_cpu_map_is_cacheable() const noexcept override {
-        // IOKitKmdTransport::bo_cpu_map() ALWAYS maps ARM64 Normal Write-Back Copyback DRAM
-        // (0x301 kIOMapCopybackCache or 0x001 default managed RAM). Return true unconditionally
-        // instead of reading a non-atomic shared global that starts false before first map.
+        // Treat every BO view as CPU-cacheable for maintenance purposes (dc cvac/civac on a
+        // non-cacheable view is harmless); last_bo_cpu_map_normal() tells whether it is Normal at all.
         return true;
     }
+    [[nodiscard]] bool last_bo_cpu_map_normal() const noexcept override { return g_last_cpu_map_normal; }
     bool bo_free(uint64_t handle) override;
     bool submit(const AbiSubmit& req, AbiSubmitReply* out) override;
     bool wait_fence(const AbiWaitFence& req) override;
@@ -928,21 +945,22 @@ bool IOKitKmdTransport::bo_cpu_map(uint64_t handle,
 
     mach_vm_address_t address = 0;
     mach_vm_size_t length = 0;
-    // Always map CPU-visible Metal BOs as Normal Write-Back Copyback (0x301) first, then default
-    // (0x001 for managed XNU RAM BOs). Never pass kIOMapWriteCombineCache (0x401, Device-GRE) or
-    // kIOMapInhibitCache (0x101, Device-nGnRnE), because IOUserClient::mapClientMemory64 overwrites
-    // the kernel's low-12-bit cache mode with userspace options and ARM64 Device memory raises
-    // EXC_ARM_DA_ALIGN (SIGBUS) on standard memset/bzero (DC ZVA) or unaligned accesses.
+    // Ask for Copyback (0x301), then the default cache mode (IOUserClient::mapClientMemory64 lets the
+    // user's cache bits replace the kernel's). XNU can only apply the mode to a one-range view or to pages
+    // it manages; on KMD pool pages a multi-range view, and the default-mode fallback, are Device memory,
+    // where unaligned stores and DC ZVA raise EXC_ARM_DA_ALIGN. last_bo_cpu_map_normal() reports which.
     static constexpr uint32_t kMapOptions[2] = {
         kSnapIoMapAnywhere | kSnapIoMapCopybackCache,
         kSnapIoMapAnywhere,
     };
     kern_return_t map_kr = kSnapIoReturnNotOpen;
+    bool copyback = false;
     for (uint32_t options : kMapOptions) {
         address = 0;
         length = 0;
         map_kr = api.map_mem64(conn_, reply.token, mach_task_self(), &address, &length, options);
         if (map_kr == KERN_SUCCESS && address != 0) {
+            copyback = (options & kSnapIoMapCacheMask) == kSnapIoMapCopybackCache;
             break;
         }
     }
@@ -953,10 +971,7 @@ bool IOKitKmdTransport::bo_cpu_map(uint64_t handle,
         last_status_.store(static_cast<int32_t>(map_kr), std::memory_order_relaxed);
         return false;
     }
-    // Both kIOMapAnywhere|kIOMapCopybackCache (0x301) and fallback kIOMapAnywhere (0x001, XNU
-    // default cache mode 0 on managed DRAM) map ARM64 Normal Write-Back Copyback memory, so CPU
-    // dcache maintenance (dc cvac / dc civac) is ALWAYS required on non-coherent GPU mappings!
-    g_last_iokit_cpu_map_was_wb = true;
+    g_last_cpu_map_normal = copyback && cpu_view_single_range(address, length);
     last_status_.store(static_cast<int32_t>(map_kr), std::memory_order_relaxed);
     *out_ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(address));
     *out_bytes = static_cast<uint64_t>(length);

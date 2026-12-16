@@ -67,8 +67,13 @@ bool A750Context::emit_a2d_solid_fill(Pm4Stream& stream,
 
     const uint32_t fmt = static_cast<uint32_t>(desc.format) & 0xffu;
     const uint32_t ifmt = static_cast<uint32_t>(desc.ifmt) & 0x7u;
-    const uint32_t swap = static_cast<uint32_t>(desc.swap) & 0x3u;
     const uint32_t tile_mode = static_cast<uint32_t>(desc.tile_mode) & 0x3u;
+    const bool use_ubwc =
+        desc.ubwc && desc.tile_mode == TileMode::Tile3 &&
+        desc.flag_iova != 0ull && (desc.flag_iova & 63ull) == 0ull &&
+        desc.flag_pitch_bytes >= 64u && (desc.flag_pitch_bytes & 63u) == 0u;
+    const uint32_t swap = use_ubwc ? static_cast<uint32_t>(ColorSwap::Wzyx)
+                                   : (static_cast<uint32_t>(desc.swap) & 0x3u);
 
     const bool is_tiled_ds = (desc.tile_mode == TileMode::Tile3);
 
@@ -120,9 +125,14 @@ bool A750Context::emit_a2d_solid_fill(Pm4Stream& stream,
         fmt |
         (tile_mode << 8) |
         (swap << 10) |
+        (use_ubwc ? (1u << 12) : 0u) |
         ((desc.ifmt == A2dIfmt::Unorm8Srgb ? 1u : 0u) << 13);
 
     const uint32_t br_xy = ((desc.height - 1u) << 16) | (desc.width - 1u);
+    const uint32_t flag_pitch_reg =
+        use_ubwc ? (((desc.flag_pitch_bytes >> 6u) & 0x7ffu) |
+                    (((desc.flag_array_pitch_bytes >> 9u) & 0x3ffffu) << 11u))
+                 : 0u;
 
     if (!stream.emit_reg(regs::kRbA2dPixelCntl, 0x00000000u) ||
         !stream.emit_reg(regs::kRbA2dBltCntl, a2d_blt_cntl) ||
@@ -134,6 +144,8 @@ bool A750Context::emit_a2d_solid_fill(Pm4Stream& stream,
         !stream.emit_reg64(regs::kRbA2dDestBufferBaseLo, desc.dst_iova) ||
         !stream.emit_reg(regs::kRbA2dDestBufferPitch, desc.pitch_bytes >> 6) ||
         !stream.emit_reg(regs::kRbA2dDestBufferArrayPitch, 0u) ||
+        !stream.emit_reg64(regs::kRbA2dDestFlagBufferBaseLo, use_ubwc ? desc.flag_iova : 0ull) ||
+        !stream.emit_reg(regs::kRbA2dDestFlagBufferPitch, flag_pitch_reg) ||
         !stream.emit_reg(regs::kGrasA2dDestTl, 0u) ||
         !stream.emit_reg(regs::kGrasA2dDestBr, br_xy)) {
         return false;
