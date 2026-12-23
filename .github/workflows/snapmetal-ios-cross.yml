@@ -55,6 +55,7 @@ jobs:
         run: |
           python3 scripts/build-and-package-snapmetal.py \
             --bundle-only \
+          set -o pipefail
             --output "$RUNNER_TEMP/snapmetal-bundle" | tee "$RUNNER_TEMP/bundle.json"
 
       - name: Build standalone snapmetal-probe (iOS arm64e CMake target)
