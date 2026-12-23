@@ -1,0 +1,87 @@
+name: SnapMetal iOS arm64e cross build (Xcode 27)
+
+# Cross-compiles the full SnapMetal runtime for iOS arm64e on a GitHub-hosted
+# xcode-27 runner (Xcode 27.x with iPhoneOS 27 SDK), then runs the host
+# (zero-LLVM) CMake build + ctest and packages NativeAdrenoMetal.bundle with
+# --bundle-only (no external trust inputs needed).
+#
+# Artifacts: gpuaddon.bin (NGPUADD2), NativeAdrenoMetal.bundle, snapmetal-probe,
+# SnapMetalDiag.ipa, SnapMetalPerf.ipa.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [gt6-ios-cross]
+    paths:
+      - '.github/workflows/snapmetal-ios-cross.yml'
+      - 'src/**'
+      - 'include/**'
+      - 'scripts/**'
+      - 'tools/**'
+
+jobs:
+  ios-cross:
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk iphoneos --show-sdk-path
+          ls -d /Applications/Xcode*.app 2>/dev/null | head -5
+
+      - name: Preflight (host + iOS)
+        run: python3 scripts/preflight.py --ios || true
+
+      - name: Host build + ctest (zero-LLVM)
+        run: |
+          cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DSNAPMETAL_BUILD_COMPILER=OFF -DCMAKE_CXX_COMPILER=clang++
+          cmake --build build-host -j 8
+          ctest --test-dir build-host --output-on-failure
+
+      - name: Build + package NativeAdrenoMetal.bundle (gpuaddon.bin, bundle-only)
+        run: |
+          python3 scripts/build-and-package-snapmetal.py \
+            --bundle-only \
+            --output "$RUNNER_TEMP/snapmetal-bundle" | tee "$RUNNER_TEMP/bundle.json"
+
+      - name: Build standalone snapmetal-probe (iOS arm64e CMake target)
+        run: |
+          cmake -S . -B build-ios27 -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT="$(xcrun --sdk iphoneos --show-sdk-path)" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64e \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=27.0 \
+            -DCMAKE_C_COMPILER="$(xcrun --sdk iphoneos --find clang)" \
+            -DCMAKE_CXX_COMPILER="$(xcrun --sdk iphoneos --find clang++)" \
+            -DSNAPMETAL_WITH_IOKIT=ON \
+            -DSNAPMETAL_BUILD_COMPILER=OFF \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-ios27 --target snapmetal_core snapmetal-probe -j 8
+          file build-ios27/snapmetal-probe || true
+
+      - name: Build SnapMetalDiag.ipa + SnapMetalPerf.ipa (host Metal shaders.metal)
+        continue-on-error: true
+        run: |
+          python3 tools/snapmetal-diag/build.py || echo "diag build failed (non-fatal)"
+          python3 tools/snapmetal-perf/build.py || echo "perf build failed (non-fatal)"
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p dist
+          cp -R "$RUNNER_TEMP/snapmetal-bundle/gpuaddon.bin" dist/ 2>/dev/null || true
+          cp -R "$RUNNER_TEMP/snapmetal-bundle/addon-staging/addons" dist/ 2>/dev/null || true
+          cp "$RUNNER_TEMP/bundle.json" dist/ 2>/dev/null || true
+          cp build-ios27/snapmetal-probe dist/ 2>/dev/null || true
+          cp tools/snapmetal-diag/SnapMetalDiag.ipa dist/ 2>/dev/null || true
+          cp tools/snapmetal-perf/SnapMetalPerf.ipa dist/ 2>/dev/null || true
+          ls -laR dist | head -60
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: snapmetal-ios-cross
+          path: dist/
+          retention-days: 14
