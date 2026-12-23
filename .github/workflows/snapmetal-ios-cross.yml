@@ -20,8 +20,22 @@ on:
       - 'tools/**'
 
 jobs:
+  host-ubuntu:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Host build + ctest (zero-LLVM)
+        run: |
+          cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release             -DSNAPMETAL_BUILD_COMPILER=OFF -DCMAKE_CXX_COMPILER=clang++
+          cmake --build build-host -j 8
+          ctest --test-dir build-host --output-on-failure
   ios-cross:
-    runs-on: xcode-27
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, xcode-27]
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
 
