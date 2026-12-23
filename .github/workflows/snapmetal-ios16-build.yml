@@ -1,0 +1,55 @@
+name: SnapMetal iOS 16.7 arm64e build (Xcode 27 SDK, minOS 16.7)
+
+# Compiles NativeAdrenoMetal.bundle + libsnapmetal.dylib + snapmetal-probe with
+# deployment target iOS 16.7 on the xcode-27 runner (iPhoneOS 27.1 SDK; iOS 17+/
+# 26+ SDK symbols are availability-guarded at runtime by respondsToSelector), then
+# uploads gpuaddon.bin + bundle + probe for GT6 (iOS 16.7.16) bring-up.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [gt6-ios-cross]
+    paths:
+      - '.github/workflows/snapmetal-ios16-build.yml'
+      - 'scripts/build-and-package-snapmetal.py'
+
+jobs:
+  ios16-build:
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build bundle for iOS 16.7 target
+        run: |
+          set -o pipefail
+          python3 scripts/build-and-package-snapmetal.py \
+            --bundle-only \
+            --ios-target arm64e-apple-ios16.7 \
+            --output "$RUNNER_TEMP/snapmetal-ios16" | tee "$RUNNER_TEMP/ios16-build.log"
+      - name: Build snapmetal-probe for iOS 16.7
+        run: |
+          set -o pipefail
+          cmake -S . -B build-ios16 -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT="$(xcrun --sdk iphoneos --show-sdk-path)" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64e \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=16.7 \
+            -DCMAKE_C_COMPILER="$(xcrun --sdk iphoneos --find clang)" \
+            -DCMAKE_CXX_COMPILER="$(xcrun --sdk iphoneos --find clang++)" \
+            -DSNAPMETAL_WITH_IOKIT=ON \
+            -DSNAPMETAL_BUILD_COMPILER=OFF \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-ios16 --target snapmetal_core snapmetal-probe -j 8
+          file build-ios16/snapmetal-probe || true
+      - name: Collect artifacts
+        run: |
+          mkdir -p dist
+          cp -R "$RUNNER_TEMP/snapmetal-ios16/gpuaddon.bin" dist/ 2>/dev/null || true
+          cp -R "$RUNNER_TEMP/snapmetal-ios16/addon-staging/addons" dist/ 2>/dev/null || true
+          cp "$RUNNER_TEMP/ios16-build.log" dist/ 2>/dev/null || true
+          cp build-ios16/snapmetal-probe dist/ 2>/dev/null || true
+          ls -laR dist | head -60
+      - uses: actions/upload-artifact@v4
+        with:
+          name: snapmetal-ios16-build
+          path: dist/
+          retention-days: 14
