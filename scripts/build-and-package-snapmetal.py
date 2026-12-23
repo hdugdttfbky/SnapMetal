@@ -275,7 +275,7 @@ def main() -> None:
     display_bundle_obj = obj_dir / 'houji_display_hooks_bundle.o'
     subprocess.run([
         clangxx,
-        '-target', 'arm64e-apple-ios27.0',
+        '-target', args.ios_target,
         '-isysroot', sdk,
         '-O3',
         '-DNDEBUG',
@@ -293,7 +293,7 @@ def main() -> None:
     display_dylib_obj = obj_dir / 'houji_display_hooks_dylib.o'
     subprocess.run([
         clangxx,
-        '-target', 'arm64e-apple-ios27.0',
+        '-target', args.ios_target,
         '-isysroot', sdk,
         '-O3',
         '-DNDEBUG',
@@ -323,7 +323,7 @@ def main() -> None:
     display_dylib_path = bundle_dir / 'libhouji_display.dylib'
     subprocess.run([
         clangxx,
-        '-target', 'arm64e-apple-ios27.0',
+        '-target', args.ios_target,
         '-isysroot', sdk,
         '-dynamiclib',
         '-install_name', '/System/Library/Extensions/NativeAdrenoMetal.bundle/libhouji_display.dylib',
