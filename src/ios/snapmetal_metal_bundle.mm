@@ -1769,6 +1769,10 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
 - (void)dealloc {
     if (_surface) CFRelease(_surface);
 }
+// iOS 27 SDK adds -minLOD to MTLTexture; report 0 (base mip level) unless a tex object exists.
+- (float)minLOD {
+    return 0.0f;
+}
 - (MTLTextureType)textureType { return _tex ? (MTLTextureType)_tex->desc.texture_type : MTLTextureType2D; }
 - (MTLPixelFormat)pixelFormat { return _tex ? (MTLPixelFormat)_tex->desc.pixel_format : MTLPixelFormatInvalid; }
 - (NSUInteger)width { return _tex ? _tex->desc.width : 0; }
@@ -3335,6 +3339,13 @@ static dispatch_queue_t snapmetal_compile_queue() {
 }
 @end
 @implementation SnapMTLComputePipeline
+// iOS 27 SDK additions: forward progress is not implemented by this driver; report the
+// default (disabled) usage and a conservative persistent-threadgroup recommendation.
+- (MTLForwardProgressUsage)forwardProgressUsage { return MTLForwardProgressUsageDefault; }
+- (NSUInteger)recommendedPersistentThreadgroupsPerGridForThreadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+    (void)threadsPerThreadgroup;
+    return 0;
+}
 - (nullable MTLComputePipelineReflection*)reflection { return nil; }
 - (MTLSize)requiredThreadsPerThreadgroup { return MTLSizeMake(0, 0, 0); }
 - (nullable id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id<MTL4BinaryFunction>)function {
