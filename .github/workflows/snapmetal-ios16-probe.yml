@@ -1,0 +1,29 @@
+name: SnapMetal iOS 16.7 probe (single xcode-27 job)
+
+# Single-job probe: compile the bundle with deployment target iOS 16.7 (SDK 27.1)
+# and upload the compiler log. Availability warnings are downgraded to warnings by
+# scripts/build-and-package-snapmetal.py when the target contains ios16/ios17.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios16-probe:
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+      - name: Probe iOS 16.7 target build (collect errors/warnings)
+        run: |
+          set -o pipefail
+          python3 scripts/build-and-package-snapmetal.py \
+            --bundle-only \
+            --ios-target arm64e-apple-ios16.7 \
+            --output "$RUNNER_TEMP/snapmetal-ios16" 2>&1 | tee "$RUNNER_TEMP/ios16-probe.log" || true
+          echo "== error summary =="
+          grep -c "error:" "$RUNNER_TEMP/ios16-probe.log" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: snapmetal-ios16-probe
+          path: ${{ runner.temp }}/ios16-probe.log
+          retention-days: 7
