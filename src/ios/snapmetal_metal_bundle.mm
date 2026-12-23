@@ -3341,7 +3341,7 @@ static dispatch_queue_t snapmetal_compile_queue() {
 @implementation SnapMTLComputePipeline
 // iOS 27 SDK additions: forward progress is not implemented by this driver; report the
 // default (disabled) usage and a conservative persistent-threadgroup recommendation.
-- (MTLForwardProgressUsage)forwardProgressUsage { return MTLForwardProgressUsageDefault; }
+- (MTLForwardProgressUsage)forwardProgressUsage { return MTLForwardProgressUsageWeak; }
 - (NSUInteger)recommendedPersistentThreadgroupsPerGridForThreadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
     (void)threadsPerThreadgroup;
     return 0;
