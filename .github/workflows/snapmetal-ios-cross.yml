@@ -95,20 +95,3 @@ jobs:
           name: snapmetal-ios-cross
           path: dist/
           retention-days: 14
-
-  ios16-probe:
-    runs-on: xcode-27
-    steps:
-      - uses: actions/checkout@v4
-      - name: Probe iOS 16.7 target build (collect SDK availability violations)
-        run: |
-          set -o pipefail
-          python3 scripts/build-and-package-snapmetal.py             --bundle-only             --ios-target arm64e-apple-ios16.7             --output "$RUNNER_TEMP/snapmetal-ios16" 2>&1 | tee "$RUNNER_TEMP/ios16-probe.log" || true
-          echo "== probe log tail =="
-          tail -120 "$RUNNER_TEMP/ios16-probe.log" || true
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: snapmetal-ios16-probe
-          path: ${{ runner.temp }}/ios16-probe.log
-          retention-days: 7
