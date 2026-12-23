@@ -226,6 +226,9 @@ def main() -> None:
         '-DSNAPMETAL_WITH_IOKIT=1',
         '-I' + str(SNAPMETAL_ROOT / 'include'),
     ]
+    ios16_mode = 'ios16' in args.ios_target or 'ios17' in args.ios_target
+    if ios16_mode:
+        common_flags += ['-Wno-unguarded-availability-new', '-Wno-unguarded-availability']
 
     obj_dir = out_dir / 'obj'
     obj_dir.mkdir(parents=True, exist_ok=True)
@@ -253,6 +256,7 @@ def main() -> None:
         core_objs.append(str(obj))
 
     mm_obj = obj_dir / 'snapmetal_metal_bundle.o'
+    mm_extra = ['-Wno-unguarded-availability-new', '-Wno-unguarded-availability'] if ios16_mode else []
     subprocess.run([
         clangxx,
         '-target', args.ios_target,
@@ -267,6 +271,7 @@ def main() -> None:
         '-I' + str(SNAPMETAL_ROOT / 'include'),
         '-I' + str(SNAPMETAL_ROOT / 'src/ios'),
         '-fobjc-arc',
+        *mm_extra,
         '-x', 'objective-c++',
         '-c', str(SNAPMETAL_ROOT / 'src/ios/snapmetal_metal_bundle.mm'),
         '-o', str(mm_obj),
