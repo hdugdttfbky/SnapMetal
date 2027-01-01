@@ -127,12 +127,11 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(info.va_start),
                 static_cast<unsigned long long>(info.va_start + info.va_size));
 
-    snapmetal::kmd::GpuVaAllocator va(info.va_start, info.va_size);
-    const uint64_t bo_iova = va.alloc(kProbeBoBytes, 4096u);
-    if (bo_iova == 0) {
-        std::fprintf(stderr, "snapmetal-probe: GPUVA alloc failed.\n");
-        return EXIT_FAILURE;
-    }
+    /* The BO's real IOVA is whatever bo_map reports (map_rep.iova): the kernel's dev-pool
+     * allocator is shared by every probe instance launchd respawns, so a client-side va
+     * allocator seeded once diverges as soon as two instances overlap. map_rep.iova is
+     * authoritative and always matches the storage the readback views map. */
+    uint64_t bo_iova = 0;
 
     snapmetal::kmd::AbiBoAllocReply bo_rep{};
     if (!kmd->bo_alloc({kProbeBoBytes, 12u, 0u}, &bo_rep)) {
@@ -147,6 +146,7 @@ int main(int argc, char** argv) {
         (void)kmd->bo_free(bo_rep.handle);
         return EXIT_FAILURE;
     }
+    bo_iova = map_rep.iova;
 
     void* cpu_ptr = nullptr;
     uint64_t cpu_bytes = 0;
