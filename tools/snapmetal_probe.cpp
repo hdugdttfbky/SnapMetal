@@ -54,6 +54,25 @@ bool submit_and_wait(snapmetal::kmd::KmdTransport& kmd,
     return true;
 }
 
+/* The CPU view of the BO is copyback-cached and holds the zeros from the
+ * initial memset; a GPU write lands in memory but the CPU keeps hitting the
+ * stale lines.  Drop them with EL0 dc civac (untrapped: SCTLR_EL1.UCI=1 on
+ * this kernel) so the readback reloads the device-written words. */
+void invalidate_bo_range(void* ptr, size_t bytes) {
+#if defined(__aarch64__)
+    constexpr uintptr_t kLine = 64u;
+    uintptr_t p = reinterpret_cast<uintptr_t>(ptr) & ~(kLine - 1u);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(ptr) + bytes;
+    __asm__ volatile("dsb ish" ::: "memory");
+    for (; p < end; p += kLine) {
+        __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+#else
+    (void)ptr; (void)bytes;
+#endif
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -160,6 +179,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "SNAPMETAL-PROBE [1/3 Loopback]: submit/wait failed.\n");
             all_ok = false;
         } else {
+            invalidate_bo_range(base + kLoopbackOffset, 64u);
             const auto* out = reinterpret_cast<const volatile uint32_t*>(base + kLoopbackOffset);
             const uint32_t got0 = out[0];
             const uint32_t got1 = out[1];
@@ -193,6 +213,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "SNAPMETAL-PROBE [2/3 A2D-Fill]: submit/wait failed.\n");
             all_ok = false;
         } else {
+            invalidate_bo_range(base + kBlitSurfaceOffset, static_cast<size_t>(kBlitPitch) * kBlitH);
             const auto* px = reinterpret_cast<const volatile uint32_t*>(base + kBlitSurfaceOffset);
             const uint32_t p00 = px[0];
             const uint32_t pmid = px[31u * kBlitW + 31u];
@@ -235,6 +256,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "SNAPMETAL-PROBE [3/3 IR3-Compute]: submit/wait failed.\n");
             all_ok = false;
         } else {
+            invalidate_bo_range(base + kComputeOutOffset, 64u);
             const auto* out = reinterpret_cast<const volatile uint32_t*>(base + kComputeOutOffset);
             const uint32_t got0 = out[0];
             const uint32_t got1 = out[1];
