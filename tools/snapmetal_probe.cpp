@@ -276,7 +276,6 @@ int main(int argc, char** argv) {
 
     (void)kmd->bo_cpu_unmap(bo_rep.handle, cpu_token, cpu_ptr);
     (void)kmd->bo_free(bo_rep.handle);
-    (void)va.free(bo_iova, kProbeBoBytes);
 
     return all_ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }
