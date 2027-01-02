@@ -11,11 +11,14 @@ on:
     branches: [gt6-ios-cross]
     paths:
       - '.github/workflows/snapmetal-ios16-build.yml'
+      - '.github/workflows/snapmetal-ios16-arm64.yml'
       - 'scripts/build-and-package-snapmetal.py'
+      - 'tools/snapmetal_probe.cpp'
 
 jobs:
   ios16-build:
     runs-on: xcode-27
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - name: Build bundle for iOS 16.7 target
@@ -26,6 +29,7 @@ jobs:
             --ios-target arm64-apple-ios16.7 \
             --output "$RUNNER_TEMP/snapmetal-ios16" | tee "$RUNNER_TEMP/ios16-build.log"
       - name: Build snapmetal-probe for iOS 16.7
+        timeout-minutes: 12
         run: |
           set -o pipefail
           cmake -S . -B build-ios16 -G Ninja \
@@ -38,18 +42,21 @@ jobs:
             -DSNAPMETAL_WITH_IOKIT=ON \
             -DSNAPMETAL_BUILD_COMPILER=OFF \
             -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-ios16 --target snapmetal_core snapmetal-probe -j 8
+          cmake --build build-ios16 --target snapmetal_core snapmetal-probe -j 8 2>&1 | tee "$RUNNER_TEMP/ios16-probe-build.log"
           file build-ios16/snapmetal-probe || true
       - name: Collect artifacts
+        if: always()
         run: |
           mkdir -p dist
           cp -R "$RUNNER_TEMP/snapmetal-ios16/gpuaddon.bin" dist/ 2>/dev/null || true
           cp -R "$RUNNER_TEMP/snapmetal-ios16/addon-staging/addons" dist/ 2>/dev/null || true
           cp "$RUNNER_TEMP/ios16-build.log" dist/ 2>/dev/null || true
+          cp "$RUNNER_TEMP/ios16-probe-build.log" dist/ 2>/dev/null || true
           cp build-ios16/snapmetal-probe dist/ 2>/dev/null || true
           ls -laR dist | head -60
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: snapmetal-ios16-build
+          name: snapmetal-ios16-arm64-build
           path: dist/
           retention-days: 14
