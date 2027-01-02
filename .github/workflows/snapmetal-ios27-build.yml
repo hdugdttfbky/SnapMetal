@@ -1,0 +1,53 @@
+name: SnapMetal iOS 27 arm64e build (Xcode 27 SDK, minOS 27.0)
+
+# Compiles NativeAdrenoMetal.bundle + libsnapmetal.dylib + snapmetal-probe with
+# the default iOS 27 target (arm64e) on the xcode-27 runner, then uploads
+# gpuaddon.bin + bundle + probe for GT6 iOS 27 migration bring-up.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [gt6-ios-cross]
+    paths:
+      - '.github/workflows/snapmetal-ios27-build.yml'
+      - 'scripts/build-and-package-snapmetal.py'
+
+jobs:
+  ios27-build:
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build bundle for iOS 27 target (default arm64e)
+        run: |
+          set -o pipefail
+          python3 scripts/build-and-package-snapmetal.py \
+            --bundle-only \
+            --output "$RUNNER_TEMP/snapmetal-ios27" | tee "$RUNNER_TEMP/ios27-build.log"
+      - name: Build snapmetal-probe for iOS 27 (arm64e)
+        run: |
+          set -o pipefail
+          cmake -S . -B build-ios27 -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT="$(xcrun --sdk iphoneos --show-sdk-path)" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64e \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=27.0 \
+            -DCMAKE_C_COMPILER="$(xcrun --sdk iphoneos --find clang)" \
+            -DCMAKE_CXX_COMPILER="$(xcrun --sdk iphoneos --find clang++)" \
+            -DSNAPMETAL_WITH_IOKIT=ON \
+            -DSNAPMETAL_BUILD_COMPILER=OFF \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-ios27 --target snapmetal_core snapmetal-probe -j 8
+          file build-ios27/snapmetal-probe || true
+      - name: Collect artifacts
+        run: |
+          mkdir -p dist
+          cp -R "$RUNNER_TEMP/snapmetal-ios27/gpuaddon.bin" dist/ 2>/dev/null || true
+          cp -R "$RUNNER_TEMP/snapmetal-ios27/addon-staging/addons" dist/ 2>/dev/null || true
+          cp "$RUNNER_TEMP/ios27-build.log" dist/ 2>/dev/null || true
+          cp build-ios27/snapmetal-probe dist/ 2>/dev/null || true
+          ls -laR dist | head -60
+      - uses: actions/upload-artifact@v4
+        with:
+          name: snapmetal-ios27-build
+          path: dist/
+          retention-days: 14
