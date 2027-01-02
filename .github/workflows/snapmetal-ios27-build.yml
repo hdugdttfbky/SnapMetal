@@ -11,10 +11,12 @@ on:
     paths:
       - '.github/workflows/snapmetal-ios27-build.yml'
       - 'scripts/build-and-package-snapmetal.py'
+      - 'tools/snapmetal_probe.cpp'
 
 jobs:
   ios27-build:
     runs-on: xcode-27
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - name: Build bundle for iOS 27 target (default arm64e)
@@ -24,6 +26,7 @@ jobs:
             --bundle-only \
             --output "$RUNNER_TEMP/snapmetal-ios27" | tee "$RUNNER_TEMP/ios27-build.log"
       - name: Build snapmetal-probe for iOS 27 (arm64e)
+        timeout-minutes: 12
         run: |
           set -o pipefail
           cmake -S . -B build-ios27 -G Ninja \
@@ -36,17 +39,20 @@ jobs:
             -DSNAPMETAL_WITH_IOKIT=ON \
             -DSNAPMETAL_BUILD_COMPILER=OFF \
             -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-ios27 --target snapmetal_core snapmetal-probe -j 8
+          cmake --build build-ios27 --target snapmetal_core snapmetal-probe -j 8 2>&1 | tee "$RUNNER_TEMP/ios27-probe-build.log"
           file build-ios27/snapmetal-probe || true
       - name: Collect artifacts
+        if: always()
         run: |
           mkdir -p dist
           cp -R "$RUNNER_TEMP/snapmetal-ios27/gpuaddon.bin" dist/ 2>/dev/null || true
           cp -R "$RUNNER_TEMP/snapmetal-ios27/addon-staging/addons" dist/ 2>/dev/null || true
           cp "$RUNNER_TEMP/ios27-build.log" dist/ 2>/dev/null || true
+          cp "$RUNNER_TEMP/ios27-probe-build.log" dist/ 2>/dev/null || true
           cp build-ios27/snapmetal-probe dist/ 2>/dev/null || true
           ls -laR dist | head -60
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: snapmetal-ios27-build
           path: dist/
